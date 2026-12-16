@@ -78,7 +78,10 @@ class _ChoInputSnapshot:
         self, root: Path, protocol_config: Mapping[str, Any],
         permitted_catalogs: tuple[TrialCatalog, ...],
         *, maximum_retained_bytes: int = _MAXIMUM_RETAINED_BYTES,
+        allow_frozen: bool = False,
     ) -> None:
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
         if (
             type(maximum_retained_bytes) is not int
             or not 0 <= maximum_retained_bytes <= _MAXIMUM_RETAINED_BYTES
@@ -92,7 +95,8 @@ class _ChoInputSnapshot:
             raise ValueError("Cho input snapshot requires unique permitted Cho catalogs")
         self._root = root.resolve()
         config: dict[str, Any] = config_snapshot(protocol_config)
-        validate_protocol(config)
+        validate_protocol(config, allow_frozen=allow_frozen)
+        self._allow_frozen = allow_frozen
         if config["datasets"]["cho2017"]["artifact_directory"] != (
             "data/processed/cho2017/profile_a"
         ):
@@ -135,7 +139,12 @@ class _ChoInputSnapshot:
         if cached is not None:
             self._entries.move_to_end(catalog.subject)
             return cached
-        loaded = load_cho_profile_a_subject(self._root, protocol_config, catalog)
+        loaded = load_cho_profile_a_subject(
+            self._root,
+            protocol_config,
+            catalog,
+            **({"allow_frozen": True} if self._allow_frozen else {}),
+        )
         self._check_configuration(protocol_config)
         pin.check_metadata()
         if (

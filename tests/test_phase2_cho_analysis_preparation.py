@@ -83,6 +83,9 @@ class SyntheticInputs:
 @pytest.fixture
 def synthetic_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SyntheticInputs:
     (tmp_path / "configs/phase2").mkdir(parents=True)
+    (tmp_path / "configs/phase2/selection_ceiling.toml").write_bytes((
+        Path(__file__).resolve().parents[1] / "configs/phase2/selection_ceiling.toml"
+    ).read_bytes())
     base_path = tmp_path / "configs/base.toml"
     base_path.write_bytes((
         Path(__file__).resolve().parents[1] / "configs/base.toml"

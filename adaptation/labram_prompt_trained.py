@@ -280,8 +280,9 @@ def continue_trained_prompt_support(
         expected.update(("classifier.head.weight", "classifier.head.bias"))
     if set(result.trainable_names) != expected:
         raise ValueError("prompt support mask differs from declared continuation")
+    final_state = result.model.classifier.state_dict()
     if any(
-        not torch.equal(result.model.classifier.state_dict()[n], v) for n, v in frozen.items()
+        not torch.equal(final_state[n], v) for n, v in frozen.items()
     ):
         raise ValueError("continuation changed a frozen classifier parameter or buffer")
     if state_digest(source) != source_sha:

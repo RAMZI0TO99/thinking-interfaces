@@ -35,6 +35,7 @@ from adaptation.labram_tuning import (
     adapt_labram_tuning_support,
     configure_labram_tuning,
 )
+from adaptation.v2_training import SupportPolicyV2
 from core.config import config_digest, config_snapshot
 from encoder.labram import LaBraMClassifier
 from evaluation.labram_parity import state_digest
@@ -255,11 +256,15 @@ class LaBraMTuningManifestRunner:
         *,
         outer_target: str,
         validation_subject: str | None = None,
+        allow_frozen: bool = False,
     ) -> None:
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
         self._root = root.resolve()
         config: dict[str, Any] = config_snapshot(protocol_config)
         self._config = config
-        validate_protocol(config)
+        self._allow_frozen = allow_frozen
+        validate_protocol(config, allow_frozen=allow_frozen)
         selection = source_selection(catalogs, target=outer_target)
         if not verify_envelope(
             selection_record, kind="source_selection", expected_payload=asdict(selection)
@@ -344,11 +349,24 @@ class LaBraMTuningManifestRunner:
         record: Mapping[str, Any],
         shots: int,
         settings: LaBraMManifestSettings,
+        *,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> LaBraMTuningPrediction:
         if not isinstance(settings, (
             LaBraMTuningSettings, LaBraMLoRASettings, LaBraMAdapterSettings, LaBraMPromptSettings
         )):
             raise ValueError("explicit LaBraM tuning, LoRA, adapter or prompt settings required")
+        if v2_support is not None:
+            if not isinstance(v2_support, SupportPolicyV2):
+                raise ValueError("v2_support must be a SupportPolicyV2 instance")
+            if not isinstance(settings, LaBraMTuningSettings):
+                raise ValueError(
+                    "v2_support on LaBraMTuningManifestRunner requires LaBraMTuningSettings"
+                )
+            if v2_support.lora_b_lr_multiplier != 1.0:
+                raise ValueError(
+                    "lora_b_lr_multiplier != 1.0 is invalid on LaBraMTuningManifestRunner"
+                )
         if isinstance(settings, LaBraMTuningSettings) and (
             settings.partial_depth is not None and settings.partial_depth > len(
                 self._source.backbone.blocks
@@ -394,7 +412,9 @@ class LaBraMTuningManifestRunner:
         elif isinstance(assets, ChoProfileAssets):
             episode = load_cho_profile_b_episode(
                 self._root, self._config, self._catalogs[subject], record,
-                shots_per_class=shots, **asdict(assets),
+                shots_per_class=shots,
+                allow_frozen=self._allow_frozen,
+                **asdict(assets),
             )
         else:
             episode = load_mmidb_profile_b_episode(
@@ -469,14 +489,18 @@ class LaBraMTuningManifestRunner:
                 partial_depth=settings.partial_depth,
                 steps=settings.steps,
                 learning_rate=settings.learning_rate,
+                v2_support=v2_support,
             )
             mask = adapted.mask
         adapted_sha = state_digest(adapted.model)
         queries = torch.from_numpy(episode.query_signals)
+        query_batch = (
+            v2_support.query_batch_size if v2_support is not None else settings.query_batch_size
+        )
         with torch.inference_mode():
             logits = torch.cat([
-                adapted.model(queries[start:start + settings.query_batch_size])
-                for start in range(0, len(queries), settings.query_batch_size)
+                adapted.model(queries[start:start + query_batch])
+                for start in range(0, len(queries), query_batch)
             ]).clone()
         if (
             logits.shape != (len(episode.binding.query_trial_ids), self._classes)
@@ -507,6 +531,7 @@ class LaBraMTuningManifestRunner:
         *,
         shots_per_class: int,
         settings: LaBraMManifestSettings,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> LaBraMTuningPrediction:
         if self._validation_subject is not None:
             raise ValueError("outer-target prediction is unavailable during inner validation")
@@ -516,6 +541,7 @@ class LaBraMTuningManifestRunner:
             episode_record,
             shots_per_class,
             settings,
+            v2_support=v2_support,
         )
 
     def predict_validation(
@@ -524,9 +550,15 @@ class LaBraMTuningManifestRunner:
         *,
         shots_per_class: int,
         settings: LaBraMManifestSettings,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> LaBraMTuningPrediction:
         if self._validation_subject is None:
             raise ValueError("this runner has no inner-validation subject")
         return self._predict(
-            self._validation_subject, "inner_validation", episode_record, shots_per_class, settings
+            self._validation_subject,
+            "inner_validation",
+            episode_record,
+            shots_per_class,
+            settings,
+            v2_support=v2_support,
         )

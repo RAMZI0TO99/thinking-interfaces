@@ -22,7 +22,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, BinaryIO, Final, Literal
 
 import torch
 from safetensors.torch import load, save
@@ -72,6 +72,7 @@ _FACTORED_MANIFEST_FIELDS = frozenset({
 _MAXIMUM_MANIFEST_BYTES = 4 * 1024**2
 _MAXIMUM_CHO_WEIGHTS_BYTES = 64 * 1024**2
 _MAXIMUM_GENERIC_WEIGHTS_BYTES = 4 * 1024**3
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +182,22 @@ def _read_file(path: Path, parent: Path, *, maximum_bytes: int) -> bytes:
     return _read_bounded_regular(path, parent, maximum_bytes)
 
 
+def _read_stream_bounded(stream: BinaryIO, maximum_bytes: int) -> bytes:
+    """Read at most maximum_bytes + 1 bytes in bounded chunks without upfront limit allocation."""
+    if type(maximum_bytes) is not int or maximum_bytes < 0:
+        raise ValueError("maximum_bytes must be a non-negative integer")
+    chunks: list[bytes] = []
+    total = 0
+    limit = maximum_bytes + 1
+    while total < limit:
+        chunk = stream.read(min(_READ_CHUNK_BYTES, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 def _read_bounded_factored(path: Path, parent: Path, expected_sha256: str) -> bytes:
     """Bound allocations before and during a packed read, then verify identity."""
     _path(path, parent)
@@ -193,7 +210,7 @@ def _read_bounded_factored(path: Path, parent: Path, expected_sha256: str) -> by
         opened = os.fstat(stream.fileno())
         if not os.path.samestat(before, opened) or before.st_size != opened.st_size:
             raise ValueError("factored selected evidence identity changed before read")
-        blob = stream.read(MAXIMUM_PACKED_BYTES + 1)
+        blob = _read_stream_bounded(stream, MAXIMUM_PACKED_BYTES)
         finished = os.fstat(stream.fileno())
     _path(path, parent)
     after = path.stat()
@@ -225,7 +242,7 @@ def _read_bounded_regular(path: Path, parent: Path, maximum_bytes: int) -> bytes
         opened = os.fstat(stream.fileno())
         if not os.path.samestat(before, opened) or before.st_mtime_ns != opened.st_mtime_ns:
             raise ValueError("selected source file identity changed before read")
-        blob = stream.read(maximum_bytes + 1)
+        blob = _read_stream_bounded(stream, maximum_bytes)
         finished = os.fstat(stream.fileno())
     _path(path, parent)
     after = path.stat()
@@ -450,13 +467,20 @@ class SelectedSourceStore:
         return paths
 
     def preflight_full_weights(
-        self, manifest_sha256: str, *, maximum_bytes: int,
+        self,
+        manifest_sha256: str,
+        *,
+        maximum_bytes: int,
+        allow_sparse: bool = False,
     ) -> SelectedWeightsPreflight:
-        """Inspect a pinned full-state file before constructing the caller model.
+        """Inspect a pinned weights file before constructing the caller model.
 
-        Restore repeats the bounded read on the opened handle. The caller may
-        compare this identity again after restore to detect file replacement.
+        By default accepts full_v1 only. When allow_sparse=True, accepts either
+        full_v1 or sparse_frozen_init_v2 manifests. Restore repeats the bounded
+        read on the opened handle.
         """
+        if type(allow_sparse) is not bool:
+            raise ValueError("allow_sparse must be a boolean")
         _digest(manifest_sha256, "selected source manifest")
         if (
             type(maximum_bytes) is not int
@@ -478,8 +502,14 @@ class SelectedSourceStore:
             or payload.get("source") != asdict(capture_source(self.root))
         ):
             raise ValueError("selected source manifest differs before weights preflight")
-        if payload.get("weights_format", _FULL_FORMAT) != _FULL_FORMAT:
-            raise ValueError("Cho selected source requires full_v1 weights")
+        weights_format = payload.get("weights_format", _FULL_FORMAT)
+        allowed_formats = {_FULL_FORMAT, _SPARSE_FORMAT} if allow_sparse else {_FULL_FORMAT}
+        if weights_format not in allowed_formats:
+            raise ValueError(
+                "Cho selected source requires full_v1 weights"
+                if not allow_sparse
+                else "Cho selected source weights format is unsupported"
+            )
         weights_sha = _digest(payload.get("weights_sha256"), "selected weights")
         if payload.get("weights_file") != f"weights/{weights_sha}.safetensors":
             raise ValueError("selected source weights path differs")

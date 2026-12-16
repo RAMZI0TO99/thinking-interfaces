@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from adaptation.labram_lora_trained import LoRASourceSettings, validate_trained_lora
-from core.config import config_snapshot
+from adaptation.v2_training import SupportPolicyV2
+from core.config import config_digest, config_snapshot
 from encoder.labram import LaBraMClassifier
 from evaluation.labram_parity import state_digest
 from evaluation.phase2_cell_aggregation_bridge import _canonical_record
@@ -120,6 +121,32 @@ def _method_config(
         raise ValueError("method configuration differs from selector and live inputs")
 
 
+def _verify_v2_support_parity(adapter: CaseAdapter, contract: Mapping[str, Any]) -> None:
+    """Enforce strict v2_support parity for both v1 (must be None) and v2 contracts."""
+    raw_v2_support = getattr(adapter, "_v2_support", None)
+    if "selection_policy" in contract:
+        if contract.get("selection_policy") != "fixed_preregistered_v2":
+            raise ValueError("unsupported selection_policy in selector contract")
+        if "v2_support_policy" not in contract:
+            raise ValueError("v2 selector contract requires explicit v2_support_policy")
+        if raw_v2_support is not None and not isinstance(raw_v2_support, SupportPolicyV2):
+            raise ValueError("adapter _v2_support must be SupportPolicyV2 or None")
+        raw_expected_v2 = contract["v2_support_policy"]
+        if raw_expected_v2 is not None and not isinstance(raw_expected_v2, Mapping):
+            raise ValueError("selector contract v2_support_policy must be mapping or None")
+        if (raw_v2_support is None) != (raw_expected_v2 is None):
+            raise ValueError("adapter v2_support policy differs from selector contract")
+        if raw_v2_support is not None and raw_expected_v2 is not None and (
+            config_digest(asdict(raw_v2_support)) != config_digest(raw_expected_v2)
+        ):
+            raise ValueError("adapter v2_support policy differs from selector contract")
+    else:
+        if "v2_source_policy" in contract or "v2_support_policy" in contract:
+            raise ValueError("v1 selector contract cannot carry v2 policy keys")
+        if raw_v2_support is not None:
+            raise ValueError("v1 selector contract cannot execute with a v2_support policy")
+
+
 def verify_cho_case_preclaim(
     *,
     root: Path,
@@ -133,8 +160,14 @@ def verify_cho_case_preclaim(
     catalogs: tuple[TrialCatalog, ...],
     selection_record: Mapping[str, Any],
     assets: Mapping[str, Any],
+    allow_frozen: bool = False,
+    allow_v2_source_shot_reuse: bool = False,
 ) -> VerifiedChoSelection:
     """Refuse incomplete/mismatched Cho evidence before claiming target work."""
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
+    if type(allow_v2_source_shot_reuse) is not bool:
+        raise ValueError("allow_v2_source_shot_reuse must be a boolean")
     if plan.dataset != "cho2017" or plan.method not in CHO_FIRST_TRANCHE:
         raise ValueError("this gate covers the selected Cho four-method tranche")
     root = root.resolve()
@@ -143,20 +176,26 @@ def verify_cho_case_preclaim(
     model_sha256, source, support = _adapter_settings(adapter, plan, candidate)
     if identity.checkpoint_sha256 != model_sha256:
         raise ValueError("cell checkpoint differs from the fitted adapter model")
+    _verify_v2_support_parity(adapter, contract)
     _method_config(plan, method_config, contract, assets)
-    return verify_cho_selection_evidence(
-        record=record,
-        evidence_sha256=evidence_sha256,
-        plan=plan,
-        protocol_config=protocol_config,
-        catalogs=catalogs,
-        selection_record=selection_record,
-        assets=assets,
-        root=root,
-        adapter_model_state_sha256=model_sha256,
-        adapter_source_settings=source,
-        adapter_support_settings=support,
-    )
+    verify_kwargs: dict[str, Any] = {
+        "record": record,
+        "evidence_sha256": evidence_sha256,
+        "plan": plan,
+        "protocol_config": protocol_config,
+        "catalogs": catalogs,
+        "selection_record": selection_record,
+        "assets": assets,
+        "root": root,
+        "adapter_model_state_sha256": model_sha256,
+        "adapter_source_settings": source,
+        "adapter_support_settings": support,
+    }
+    if allow_frozen:
+        verify_kwargs["allow_frozen"] = True
+    if allow_v2_source_shot_reuse:
+        verify_kwargs["allow_v2_source_shot_reuse"] = True
+    return verify_cho_selection_evidence(**verify_kwargs)
 
 
 def verify_cho_adapter_posttarget(
@@ -164,10 +203,11 @@ def verify_cho_adapter_posttarget(
     evidence_record: Mapping[str, Any],
 ) -> None:
     """Recheck the live selected source after target adaptation and prediction."""
-    _, candidate = _candidate(evidence_record)
+    contract, candidate = _candidate(evidence_record)
     model_sha256, source, support = _adapter_settings(adapter, plan, candidate)
     if model_sha256 != identity.checkpoint_sha256:
         raise ValueError("selected source model changed during Cho target work")
+    _verify_v2_support_parity(adapter, contract)
     if (
         config_snapshot(source) != config_snapshot(candidate["source"])
         or config_snapshot(support) != config_snapshot(candidate["support"])

@@ -99,8 +99,17 @@ def read_catalog(
     ), metadata
 
 
-def validate_protocol(config: dict[str, Any]) -> tuple[int, ...]:
+def validate_protocol(
+    config: dict[str, Any], *, allow_frozen: bool = False
+) -> tuple[int, ...]:
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
     settings = config["protocol"]
+    frozen_ok = (
+        type(settings["experiment_frozen"]) is bool
+        if allow_frozen
+        else settings["experiment_frozen"] is False
+    )
     if (
         type(settings["schema_version"]) is not int
         or settings["schema_version"] != 1
@@ -109,9 +118,9 @@ def validate_protocol(config: dict[str, Any]) -> tuple[int, ...]:
         or settings["scientific_mode"] != "exploratory"
         or settings["support_policy"] != "nested_fixed_earliest"
         or settings["query_policy"] != "all_retained_after_maximum_support"
-        or settings["inner_validation"] != "source_subject_loso"
+        or settings["inner_validation"] not in ("source_subject_loso", "fixed_preregistered_v2")
         or settings["support_draw_seed"] != "not_applicable_fixed_order"
-        or settings["experiment_frozen"] is not False
+        or not frozen_ok
     ):
         raise ValueError("this preparation audit requires the unfrozen exploratory v2 protocol")
     raw = settings["shots_per_class"]

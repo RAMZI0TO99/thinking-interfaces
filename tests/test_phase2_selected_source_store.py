@@ -11,10 +11,11 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, replace
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 from time import sleep
-from typing import Any
+from typing import Any, BinaryIO, cast
 from unittest.mock import patch
 
 import torch
@@ -195,6 +196,85 @@ class SelectedSourceStoreTests(unittest.TestCase):
                 decode.assert_not_called()
                 self.assertEqual(state_digest(target), before)
                 publication.weights_path.write_bytes(original_weights)
+
+    def test_bounded_regular_read_chunks_large_ceiling_without_full_limit_allocation(self) -> None:
+        from evaluation.phase2_selected_source_store import (
+            _MAXIMUM_GENERIC_WEIGHTS_BYTES,
+            _READ_CHUNK_BYTES,
+            _read_bounded_factored,
+            _read_bounded_regular,
+            _read_stream_bounded,
+        )
+
+        publication = self.publish()
+        expected_blob = publication.weights_path.read_bytes()
+        read_sizes: list[int] = []
+        original_open = Path.open
+
+        class _SpyStream:
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _SpyStream:
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc: Any) -> Any:
+                return self._inner.__exit__(*exc)
+
+            def fileno(self) -> int:
+                return self._inner.fileno()
+
+            def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                return self._inner.read(size)
+
+        watched = publication.weights_path
+
+        def spy_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            handle = original_open(path, *args, **kwargs)
+            if path == watched:
+                return _SpyStream(cast(BinaryIO, handle))
+            return handle
+
+        with patch.object(Path, "open", new=spy_open):
+            blob = _read_bounded_regular(
+                publication.weights_path,
+                publication.weights_path.parent,
+                _MAXIMUM_GENERIC_WEIGHTS_BYTES,
+            )
+        self.assertEqual(blob, expected_blob)
+        self.assertTrue(read_sizes)
+        self.assertTrue(all(0 < size <= _READ_CHUNK_BYTES for size in read_sizes))
+
+        # Also verify _read_bounded_factored reads in bounded chunks
+        factored_evidence = self.complete_factored_record(self.evidence, bindings=False)
+        factored_pub = self.store.publish(
+            self.model, factored_evidence, evidence_sha256=factored_evidence["sha256"],
+            protocol_config=self.protocol, model_recipe=self.recipe,
+            evidence_format="factored_json_v1",
+        )
+        expected_factored = factored_pub.evidence_path.read_bytes()
+        factored_sha = hashlib.sha256(expected_factored).hexdigest()
+        read_sizes.clear()
+        watched = factored_pub.evidence_path
+        with patch.object(Path, "open", new=spy_open):
+            factored_blob = _read_bounded_factored(
+                factored_pub.evidence_path,
+                factored_pub.evidence_path.parent,
+                factored_sha,
+            )
+        self.assertEqual(factored_blob, expected_factored)
+        self.assertTrue(read_sizes)
+        self.assertTrue(all(0 < size <= _READ_CHUNK_BYTES for size in read_sizes))
+
+        # Verify bounded chunked reader stops at maximum_bytes + 1 and refuses invalid limits
+        stream = BytesIO(b"x" * (_READ_CHUNK_BYTES + 25))
+        oversize = _read_stream_bounded(stream, _READ_CHUNK_BYTES + 10)
+        self.assertEqual(len(oversize), _READ_CHUNK_BYTES + 11)
+        for bad_limit in (-1, True):
+            with self.assertRaisesRegex(ValueError, "non-negative integer"):
+                _read_stream_bounded(BytesIO(b"x"), bad_limit)
 
     def sparse_pair(
         self, method: str = "labram_linear"

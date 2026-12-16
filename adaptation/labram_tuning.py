@@ -11,6 +11,11 @@ import torch
 from torch import nn
 from torch.nn.utils import parametrize
 
+from adaptation.v2_training import (
+    SupportPolicyV2,
+    build_adamw_param_groups,
+    l2_sp_penalty,
+)
 from encoder.labram import LaBraMClassifier, configure_trainable_depth
 
 TuningMethod = Literal["linear", "partial", "full"]
@@ -94,14 +99,20 @@ def adapt_labram_tuning_support(
     partial_depth: int | None = None,
     steps: int,
     learning_rate: float,
+    v2_support: SupportPolicyV2 | None = None,
 ) -> TuningEpisodeResult:
-    """Clone the immutable source and run fresh full-support SGD in eval mode.
+    """Clone the immutable source and run fresh full-support tuning in eval mode.
 
-    No query argument, optimizer reuse or head reinitialization. Call with the
-    same source template to reset an episode. SGD and fixed support steps are
-    explicit engineering choices, not the future source-validated search budget.
-    Dataset permission, label mapping and source identity belong to the runner.
+    When ``v2_support`` is ``None``, executes the unchanged legacy v1 SGD path.
+    When ``v2_support`` is supplied, supports opt-in AdamW/SGD, label smoothing,
+    L2-SP anchoring to ``source_model``, gradient clipping, and ``head_only``
+    scope while preserving ``model.eval()`` and frozen-tensor invariance.
     """
+    if v2_support is not None:
+        if not isinstance(v2_support, SupportPolicyV2):
+            raise ValueError("v2_support must be a SupportPolicyV2 instance")
+        if v2_support.lora_b_lr_multiplier != 1.0:
+            raise ValueError("lora_b_lr_multiplier != 1.0 is invalid for non-LoRA tuning support")
     if (
         type(steps) is not int
         or steps < 1
@@ -127,28 +138,80 @@ def adapt_labram_tuning_support(
             "finite named-channel inputs and integer support labels for all classes required"
         )
     model = copy.deepcopy(source_model)
-    mask = configure_labram_tuning(model, method=method, partial_depth=partial_depth)
+    if method not in ("linear", "partial", "full"):
+        raise ValueError(f"unknown tuning method: {method}")
+    if method == "partial":
+        if type(partial_depth) is not int or not 1 <= partial_depth <= len(model.backbone.blocks):
+            raise ValueError("partial_depth must be an integer between 1 and the block count")
+    elif partial_depth is not None:
+        raise ValueError("partial_depth is only valid for partial tuning")
+    if v2_support is not None and v2_support.support_scope == "head_only":
+        effective_method: TuningMethod = "linear"
+        effective_depth: int | None = None
+    else:
+        effective_method = method
+        effective_depth = partial_depth
+    mask = configure_labram_tuning(
+        model, method=effective_method, partial_depth=effective_depth
+    )
     model.eval()
     for parameter in model.parameters():
         parameter.grad = None
+    frozen = {
+        name: value.detach().clone()
+        for name, value in model.state_dict().items()
+        if name not in mask.trainable_names
+    }
     selected = [p for p in model.parameters() if p.requires_grad]
     weight = next(model.parameters())
     inputs = support_inputs.detach().to(device=weight.device, dtype=weight.dtype).clone()
     targets = support_targets.detach().to(device=weight.device).clone()
-    optimizer = torch.optim.SGD(selected, lr=learning_rate)
-    criterion = nn.CrossEntropyLoss()
+    if v2_support is None:
+        optimizer: torch.optim.Optimizer = torch.optim.SGD(selected, lr=learning_rate)
+        criterion = nn.CrossEntropyLoss()
+        total_steps = steps
+        anchor_params: dict[str, torch.Tensor] = {}
+    else:
+        total_steps = v2_support.steps
+        anchor_params = {
+            name: param.detach().clone()
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+        if v2_support.optimizer == "adamw":
+            groups = build_adamw_param_groups(
+                model,
+                base_lr=v2_support.learning_rate,
+                weight_decay=v2_support.weight_decay,
+                num_blocks=len(model.backbone.blocks),
+            )
+            optimizer = torch.optim.AdamW(groups, betas=v2_support.betas)
+        else:
+            optimizer = torch.optim.SGD(
+                selected, lr=v2_support.learning_rate, weight_decay=v2_support.weight_decay
+            )
+        criterion = nn.CrossEntropyLoss(label_smoothing=v2_support.label_smoothing)
     losses = []
-    for _ in range(steps):
+    for _ in range(total_steps):
         optimizer.zero_grad(set_to_none=True)
         loss = criterion(model(inputs), targets)
+        if v2_support is not None and v2_support.l2_sp_lambda > 0.0:
+            loss = loss + l2_sp_penalty(
+                model, anchor_params, l2_sp_lambda=v2_support.l2_sp_lambda
+            )
         if not torch.isfinite(loss):
             raise ValueError("nonfinite support loss")
         loss.backward()
         if any(p.grad is None or not torch.isfinite(p.grad).all() for p in selected):
             raise ValueError("missing or nonfinite selected support gradient")
+        if v2_support is not None and v2_support.grad_clip_norm is not None:
+            torch.nn.utils.clip_grad_norm_(selected, v2_support.grad_clip_norm)
         optimizer.step()
         if any(not torch.isfinite(p).all() for p in selected):
             raise ValueError("nonfinite adapted parameter")
         losses.append(float(loss.detach()))
     optimizer.zero_grad(set_to_none=True)
+    final_state = model.state_dict()
+    if any(not torch.equal(value, final_state[name]) for name, value in frozen.items()):
+        raise ValueError("support tuning changed a frozen parameter or buffer")
     return TuningEpisodeResult(model, mask, tuple(losses))

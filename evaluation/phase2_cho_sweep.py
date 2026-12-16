@@ -143,6 +143,9 @@ def _verify_resume_publication(
     root: Path, record: Mapping[str, Any], *, plan: Any,
     route: ChoFirstTrancheRoute, method_config: Mapping[str, Any],
     identity: CellIdentity, pins: Mapping[str, Any],
+    selected_source_store: Any | None = None,
+    allow_frozen: bool = False,
+    allow_v2_source_shot_reuse: bool = False,
 ) -> None:
     """Reverify saved selection and publication without restoring model tensors."""
     from core.config import config_snapshot
@@ -155,6 +158,10 @@ def _verify_resume_publication(
     from evaluation.phase2_cho_source_restore import prepare_cho_source_restore
     from evaluation.phase2_selection_evidence_binding import verify_cho_selection_evidence
 
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
+    if type(allow_v2_source_shot_reuse) is not bool:
+        raise ValueError("allow_v2_source_shot_reuse must be a boolean")
     try:
         metrics = record["payload"]["metrics"]
         inputs = route.inputs_for(plan)
@@ -170,33 +177,50 @@ def _verify_resume_publication(
             derive_cho_method_template(plan, contract, inputs.assets)
         ):
             raise ValueError("saved selection candidate or method configuration differs")
-        verify_cho_selection_evidence(
-            record=evidence, evidence_sha256=evidence_sha256, plan=plan,
-            protocol_config=inputs.protocol_config, catalogs=inputs.catalogs,
-            selection_record=inputs.selection_record, assets=inputs.assets, root=root,
-            adapter_model_state_sha256=identity.checkpoint_sha256,
-            adapter_source_settings=candidates[0]["source"],
-            adapter_support_settings=candidates[0]["support"],
-        )
+        verify_ev_kwargs: dict[str, Any] = {
+            "record": evidence,
+            "evidence_sha256": evidence_sha256,
+            "plan": plan,
+            "protocol_config": inputs.protocol_config,
+            "catalogs": inputs.catalogs,
+            "selection_record": inputs.selection_record,
+            "assets": inputs.assets,
+            "root": root,
+            "adapter_model_state_sha256": identity.checkpoint_sha256,
+            "adapter_source_settings": candidates[0]["source"],
+            "adapter_support_settings": candidates[0]["support"],
+        }
+        if allow_frozen:
+            verify_ev_kwargs["allow_frozen"] = True
+        if allow_v2_source_shot_reuse:
+            verify_ev_kwargs["allow_v2_source_shot_reuse"] = True
+        verify_cho_selection_evidence(**verify_ev_kwargs)
         manifest_path = _evidence_path(root, metrics["selected_source_manifest_path"])
-        prepared = prepare_cho_source_restore(
-            root=root, plan=plan, method_config=method_config,
-            expected_method_config_sha256=identity.method_config_sha256,
-            selected_candidate=payload["selected_candidate"],
-        )
-        verify_cho_selected_manifest_files(
-            root, manifest_path,
-            manifest_sha256=metrics["selected_source_manifest_sha256"],
-            evidence_sha256=evidence_sha256,
-            selection_contract_sha256=payload["contract_sha256"],
-            selected_candidate=payload["selected_candidate"],
-            protocol_config_sha256=identity.protocol_sha256,
-            expected_source=SourceProvenance(
+        prep_kwargs: dict[str, Any] = {
+            "root": root,
+            "plan": plan,
+            "method_config": method_config,
+            "expected_method_config_sha256": identity.method_config_sha256,
+            "selected_candidate": payload["selected_candidate"],
+        }
+        if plan.shots_per_class != 5:
+            prep_kwargs["allowed_shots"] = (plan.shots_per_class,)
+        prepared = prepare_cho_source_restore(**prep_kwargs)
+        verify_manifest_kwargs: dict[str, Any] = {
+            "manifest_sha256": metrics["selected_source_manifest_sha256"],
+            "evidence_sha256": evidence_sha256,
+            "selection_contract_sha256": payload["contract_sha256"],
+            "selected_candidate": payload["selected_candidate"],
+            "protocol_config_sha256": identity.protocol_sha256,
+            "expected_source": SourceProvenance(
                 pins["git_commit"], pins["source_sha256"], pins["git_dirty"],
             ),
-            model_recipe_sha256=config_digest_of(prepared.model_recipe),
-            model_state_sha256=identity.checkpoint_sha256,
-        )
+            "model_recipe_sha256": config_digest_of(prepared.model_recipe),
+            "model_state_sha256": identity.checkpoint_sha256,
+        }
+        if selected_source_store is not None:
+            verify_manifest_kwargs["store_root"] = selected_source_store.output
+        verify_cho_selected_manifest_files(root, manifest_path, **verify_manifest_kwargs)
         attestation = metrics["target_input_attestation"]
         expected = {
             "schema": "cho2017-target-input-v1", "method": plan.method,
@@ -368,6 +392,9 @@ def run_cho_first_tranche_sweep(
     *, root: Path, recorder: CaseRecorder, route: ChoFirstTrancheRoute,
     admission_path: Path, method_configs: Mapping[str, Mapping[str, Any]],
     case_runner: CaseRunner, worker: str, receipt_path: Path,
+    selected_source_store: Any | None = None,
+    allow_frozen: bool = False,
+    allow_v2_source_shot_reuse: bool = False,
 ) -> dict[str, Any]:
     """Execute incomplete cases under stable pins, stopping on shared refusals.
 
@@ -376,6 +403,10 @@ def run_cho_first_tranche_sweep(
     injectable runner remains responsible for supervising the entire expensive
     case; target-only timers cannot bound source selection.
     """
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
+    if type(allow_v2_source_shot_reuse) is not bool:
+        raise ValueError("allow_v2_source_shot_reuse must be a boolean")
     root = root.resolve()
     if receipt_path.exists():
         raise RuntimeError("sweep receipt already exists")
@@ -421,9 +452,20 @@ def run_cho_first_tranche_sweep(
                 method_config=method_configs[plan.method], pins=before,
             )
             resumed_identities[plan.identity_key] = identity
+            resume_pub_kwargs: dict[str, Any] = {
+                "plan": plan,
+                "route": route,
+                "method_config": method_configs[plan.method],
+                "identity": identity,
+                "pins": before,
+                "selected_source_store": selected_source_store,
+            }
+            if allow_frozen:
+                resume_pub_kwargs["allow_frozen"] = True
+            if allow_v2_source_shot_reuse:
+                resume_pub_kwargs["allow_v2_source_shot_reuse"] = True
             _verify_resume_publication(
-                root, measured[plan.identity_key], plan=plan, route=route,
-                method_config=method_configs[plan.method], identity=identity, pins=before,
+                root, measured[plan.identity_key], **resume_pub_kwargs,
             )
         if resumed_plans:
             completion = recorder.completion(resumed_plans)
@@ -629,6 +671,13 @@ class ProductionChoCaseRunner:
         labram_template: Any | None,
         maximum_gradient_steps: int,
         labram_source_selection_runner: Callable[[Any], Any] | None = None,
+        source_device: str = "cpu",
+        operator_compute_admitted: bool = False,
+        weights_format_by_method: Mapping[str, str] | None = None,
+        selected_source_store: Any | None = None,
+        write_legacy_evidence_copy: bool = True,
+        allow_frozen: bool = False,
+        evaluate_shots: tuple[int, ...] | None = None,
     ) -> None:
         if type(maximum_gradient_steps) is not int or maximum_gradient_steps < 1:
             raise ValueError("a positive gradient-step ceiling is required")
@@ -636,6 +685,27 @@ class ProductionChoCaseRunner:
             labram_source_selection_runner
         ):
             raise ValueError("LaBraM source selection runner must be callable")
+        if source_device not in ("cpu", "cuda:0"):
+            raise ValueError("source_device must be 'cpu' or 'cuda:0'")
+        if type(operator_compute_admitted) is not bool:
+            raise ValueError("operator_compute_admitted must be a boolean")
+        if type(write_legacy_evidence_copy) is not bool:
+            raise ValueError("write_legacy_evidence_copy must be a boolean")
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
+        if evaluate_shots is not None and (
+            not isinstance(evaluate_shots, tuple)
+            or not evaluate_shots
+            or any(type(s) is not int or s < 1 for s in evaluate_shots)
+            or len(set(evaluate_shots)) != len(evaluate_shots)
+        ):
+            raise ValueError("evaluate_shots must be None or distinct positive integers")
+        validated_formats: dict[str, str] = {}
+        if weights_format_by_method is not None:
+            for method_name, fmt in weights_format_by_method.items():
+                if fmt not in ("full_v1", "sparse_frozen_init_v2"):
+                    raise ValueError(f"unsupported weights format for {method_name}: {fmt}")
+                validated_formats[str(method_name)] = str(fmt)
         # The selectors enforce their own hard engineering ceilings; this
         # runner only passes the configured value through.
         self.root = root.resolve()
@@ -649,6 +719,13 @@ class ProductionChoCaseRunner:
         self.labram_template = labram_template
         self.maximum_gradient_steps = maximum_gradient_steps
         self._labram_source_selection_runner = labram_source_selection_runner
+        self._source_device = source_device
+        self._operator_compute_admitted = operator_compute_admitted
+        self._weights_format_by_method = validated_formats
+        self._selected_source_store = selected_source_store
+        self._write_legacy_evidence_copy = write_legacy_evidence_copy
+        self._allow_frozen = allow_frozen
+        self._evaluate_shots = evaluate_shots
 
     def __call__(
         self, *, plan: Any, executor: Any, route: Any,
@@ -658,8 +735,13 @@ class ProductionChoCaseRunner:
 
         from adaptation.labram_source import BCILaBraMSourceSelector
         from adaptation.source_selection import BCIEEGNetSourceSelector
+        from adaptation.v2_training import SourceTrainingPolicyV2, SupportPolicyV2
         from evaluation.labram_parity import state_digest
         from evaluation.phase2_cho_publication_gate import publish_verified_cho_source
+        from evaluation.phase2_cho_source_restore import (
+            _new_model,
+            prepare_cho_source_restore,
+        )
         from evaluation.phase2_pilot import (
             AnchorAdapter,
             LaBraMTunedAdapter,
@@ -674,41 +756,102 @@ class ProductionChoCaseRunner:
         candidates = materialize_cho_candidates(
             plan.method, method_config, plan.model_seed,
         )
+        is_v2 = method_config.get("selection_policy") == "fixed_preregistered_v2"
+        if self._evaluate_shots is not None:
+            if not is_v2:
+                raise ValueError("evaluate_shots source reuse requires fixed_preregistered_v2")
+            if plan.shots_per_class not in self._evaluate_shots:
+                raise ValueError("planned primary shot level must belong to evaluate_shots")
+            from core.config import config_snapshot as _config_snapshot
+            from scripts.audit_phase2_protocol import validate_protocol as _validate_protocol
+
+            protocol_shots = _validate_protocol(
+                _config_snapshot(self.protocol_config), allow_frozen=self._allow_frozen,
+            )
+            if any(shot not in protocol_shots for shot in self._evaluate_shots):
+                raise ValueError("evaluate_shots contains a shot level outside the protocol")
+            shot_order: tuple[int, ...] = (
+                plan.shots_per_class,
+                *(s for s in self._evaluate_shots if s != plan.shots_per_class),
+            )
+        else:
+            shot_order = (plan.shots_per_class,)
+        v2_source: SourceTrainingPolicyV2 | None = None
+        v2_support: SupportPolicyV2 | None = None
+        if is_v2:
+            raw_src = dict(method_config["v2_source_policy"])
+            if isinstance(raw_src.get("betas"), list):
+                raw_src["betas"] = tuple(raw_src["betas"])
+            v2_source = SourceTrainingPolicyV2(**raw_src)
+            if method_config.get("v2_support_policy") is not None:
+                raw_sup = dict(method_config["v2_support_policy"])
+                if isinstance(raw_sup.get("betas"), list):
+                    raw_sup["betas"] = tuple(raw_sup["betas"])
+                v2_support = SupportPolicyV2(**raw_sup)
         selector: Any
         if plan.method == "eegnet":
+            eeg_kwargs: dict[str, Any] = {
+                "outer_target": plan.target_subject,
+                "candidates": candidates,
+                "seed": plan.model_seed,
+                "shots_per_class": plan.shots_per_class,
+                "maximum_gradient_steps": self.maximum_gradient_steps,
+            }
+            if is_v2:
+                eeg_kwargs.update(
+                    selection_policy="fixed_preregistered_v2",
+                    v2_source=v2_source,
+                    v2_support=v2_support,
+                    source_device=self._source_device,
+                    operator_compute_admitted=self._operator_compute_admitted,
+                )
+            if self._allow_frozen:
+                eeg_kwargs["allow_frozen"] = True
             selector = BCIEEGNetSourceSelector(
                 self.root, self.protocol_config, self.catalogs, selection_record,
-                self.profile_a_manifests,
-                outer_target=plan.target_subject, candidates=candidates,
-                seed=plan.model_seed, shots_per_class=plan.shots_per_class,
-                maximum_gradient_steps=self.maximum_gradient_steps,
+                self.profile_a_manifests, **eeg_kwargs,
             )
         else:
             if self.labram_template is None:
                 raise ValueError("a pinned LaBraM template is required for LaBraM cases")
+            lab_kwargs: dict[str, Any] = {
+                "outer_target": plan.target_subject,
+                "template_state_sha256": state_digest(self.labram_template),
+                "candidates": candidates,
+                "seed": plan.model_seed,
+                "shots_per_class": plan.shots_per_class,
+                "maximum_gradient_steps": self.maximum_gradient_steps,
+            }
+            if is_v2:
+                lab_kwargs.update(
+                    selection_policy="fixed_preregistered_v2",
+                    v2_source=v2_source,
+                    v2_support=v2_support,
+                    source_device=self._source_device,
+                    operator_compute_admitted=self._operator_compute_admitted,
+                )
+            if self._allow_frozen:
+                lab_kwargs["allow_frozen"] = True
             selector = BCILaBraMSourceSelector(
                 self.root, self.protocol_config, self.catalogs, selection_record,
-                self.labram_template, self.profile_assets,
-                outer_target=plan.target_subject,
-                template_state_sha256=state_digest(self.labram_template),
-                candidates=candidates, seed=plan.model_seed,
-                shots_per_class=plan.shots_per_class,
-                maximum_gradient_steps=self.maximum_gradient_steps,
+                self.labram_template, self.profile_assets, **lab_kwargs,
             )
         if plan.method != "eegnet" and self._labram_source_selection_runner is not None:
             selected = self._labram_source_selection_runner(selector)
         else:
             selected = selector.run_selection()
         evidence = selected.evidence
-        evidence_sha256 = evidence.record["sha256"]
-        evidence_path = self.root / "runs/phase2/selection_evidence" / f"{evidence_sha256}.json"
-        if not evidence_path.exists():
-            evidence.write(evidence_path, output_root=self.root / "runs/phase2")
-        winner_name = evidence.record["payload"]["selected_candidate"]
+        evidence_record = evidence.record
+        evidence_sha256 = evidence_record["sha256"]
+        winner_name = evidence_record["payload"]["selected_candidate"]
         winner = next(c for c in candidates if c.name == winner_name)
         adapter: Any
         if plan.method == "eegnet":
-            adapter = AnchorAdapter("eegnet", winner.support, selected.source)
+            adapter = AnchorAdapter(
+                "eegnet", winner.support, selected.source,
+                v2_support=v2_support,
+                allow_frozen=self._allow_frozen,
+            )
         elif plan.method == "labram_lora":
             from encoder.labram import LaBraMClassifier
 
@@ -716,13 +859,19 @@ class ProductionChoCaseRunner:
                 raise ValueError("lora selection returned an unexpected model class")
             adapter = TrainedLaBraMAdapter(
                 "labram_lora", selected.source, winner.source, winner.support,
+                v2_support=v2_support,
+                allow_frozen=self._allow_frozen,
             )
         else:
             from encoder.labram import LaBraMClassifier
 
             if not isinstance(selected.source, LaBraMClassifier):
                 raise ValueError("plain LaBraM selection returned an unexpected model class")
-            adapter = LaBraMTunedAdapter(plan.method, selected.source, winner.support)
+            adapter = LaBraMTunedAdapter(
+                plan.method, selected.source, winner.support,
+                v2_support=v2_support,
+                allow_frozen=self._allow_frozen,
+            )
         target_catalog = next(
             catalog for catalog in self.catalogs
             if catalog.subject == plan.target_subject
@@ -739,36 +888,132 @@ class ProductionChoCaseRunner:
             preprocessing_sha256=target_catalog.preprocessing_sha256,
             checkpoint_sha256=state_digest(fitted),
         )
-        verified = verify_cho_selection_evidence(
-            record=evidence.record, evidence_sha256=evidence_sha256, plan=plan,
-            protocol_config=self.protocol_config, catalogs=self.catalogs,
-            selection_record=selection_record,
-            root=self.root, adapter_model_state_sha256=state_digest(fitted),
-            adapter_source_settings=_asdict(winner.source),
-            adapter_support_settings=_asdict(winner.support),
-            assets=assets,
-        )
-        publication = publish_verified_cho_source(
-            root=self.root, plan=plan, adapter=adapter, identity=identity,
-            method_config=method_config, protocol_config=self.protocol_config,
-            evidence_path=evidence_path, selection=verified,
-        )
+        verify_ev_kwargs: dict[str, Any] = {
+            "record": evidence_record,
+            "evidence_sha256": evidence_sha256,
+            "plan": plan,
+            "protocol_config": self.protocol_config,
+            "catalogs": self.catalogs,
+            "selection_record": selection_record,
+            "root": self.root,
+            "adapter_model_state_sha256": state_digest(fitted),
+            "adapter_source_settings": _asdict(winner.source),
+            "adapter_support_settings": _asdict(winner.support),
+            "assets": assets,
+        }
+        if self._allow_frozen:
+            verify_ev_kwargs["allow_frozen"] = True
+        verified = verify_cho_selection_evidence(**verify_ev_kwargs)
+        weights_format = self._weights_format_by_method.get(plan.method, "full_v1")
+        allowed_shots = (plan.shots_per_class,) if plan.shots_per_class != 5 else (5,)
+        initial_model = None
+        if weights_format == "sparse_frozen_init_v2":
+            prepared = prepare_cho_source_restore(
+                root=self.root, plan=plan, method_config=method_config,
+                expected_method_config_sha256=identity.method_config_sha256,
+                selected_candidate=winner_name,
+                allowed_shots=allowed_shots,
+            )
+            ev_payload = evidence_record["payload"]
+            initial_model = _new_model(
+                prepared,
+                contract=ev_payload["contract"],
+                final_fit=ev_payload["final_source_fit"],
+            )
+        pub_kwargs: dict[str, Any] = {
+            "root": self.root,
+            "plan": plan,
+            "adapter": adapter,
+            "identity": identity,
+            "method_config": method_config,
+            "protocol_config": self.protocol_config,
+            "selection": verified,
+        }
+        if self._write_legacy_evidence_copy:
+            evidence_path = (
+                self.root / "runs/phase2/selection_evidence" / f"{evidence_sha256}.json"
+            )
+            if not evidence_path.exists():
+                evidence.write(evidence_path, output_root=self.root / "runs/phase2")
+            pub_kwargs["evidence_path"] = evidence_path
+        else:
+            pub_kwargs["evidence_path"] = None
+            pub_kwargs["evidence_record"] = evidence_record
+        if weights_format != "full_v1":
+            pub_kwargs["weights_format"] = weights_format
+            pub_kwargs["initial_model"] = initial_model
+        if self._selected_source_store is not None:
+            pub_kwargs["store"] = self._selected_source_store
+        if allowed_shots != (5,):
+            pub_kwargs["allowed_shots"] = allowed_shots
+        publication = publish_verified_cho_source(**pub_kwargs)
         published = publication.publication
-        result = executor.run_case(
-            plan, adapter=adapter, identity=identity,
-            method_config=method_config,
-            selection_evidence_sha256=evidence_sha256,
-            selection_evidence_path=evidence_path,
-            protocol_config=self.protocol_config, catalogs=self.catalogs,
-            selection_record=selection_record, episode_record=episode_record,
-            assets=assets,
+        executor_evidence_path = (
+            pub_kwargs["evidence_path"]
+            if self._write_legacy_evidence_copy
+            else published.evidence_path
         )
-        return {
-            "cell": str(result["cell"]),
+        cells_by_shot: dict[int, str] = {}
+        from evaluation.phase2_runner import CasePlan as _CasePlan
+
+        for shot in shot_order:
+            if shot == plan.shots_per_class:
+                shot_plan = plan
+                shot_identity = identity
+            else:
+                shot_plan = _CasePlan(
+                    plan.dataset,
+                    plan.target_subject,
+                    plan.method,
+                    shot,
+                    plan.model_seed,
+                    plan.repetition,
+                )
+                shot_identity = sweep_cell_identity(
+                    root=self.root,
+                    plan=shot_plan,
+                    method_config=method_config,
+                    protocol_sha256=config_digest_of(self.protocol_config),
+                    episode_sha256=episode_record["sha256"],
+                    selection_sha256=selection_record["sha256"],
+                    preprocessing_sha256=target_catalog.preprocessing_sha256,
+                    checkpoint_sha256=state_digest(fitted),
+                )
+            shot_allowed = (shot,) if shot != 5 else (5,)
+            run_kwargs: dict[str, Any] = {
+                "adapter": adapter,
+                "identity": shot_identity,
+                "method_config": method_config,
+                "selection_evidence_sha256": evidence_sha256,
+                "selection_evidence_path": executor_evidence_path,
+                "protocol_config": self.protocol_config,
+                "catalogs": self.catalogs,
+                "selection_record": selection_record,
+                "episode_record": episode_record,
+                "assets": assets,
+            }
+            if weights_format != "full_v1":
+                run_kwargs["weights_format"] = weights_format
+                run_kwargs["initial_model"] = initial_model
+            if self._selected_source_store is not None:
+                run_kwargs["selected_source_store"] = self._selected_source_store
+            if shot_allowed != (5,):
+                run_kwargs["allowed_shots"] = shot_allowed
+            if self._allow_frozen:
+                run_kwargs["allow_frozen"] = True
+            if shot != plan.shots_per_class:
+                run_kwargs["allow_v2_source_shot_reuse"] = True
+            result = executor.run_case(shot_plan, **run_kwargs)
+            cells_by_shot[shot] = str(result["cell"])
+        out: dict[str, Any] = {
+            "cell": cells_by_shot[plan.shots_per_class],
             "selection_evidence_sha256": evidence_sha256,
             "selected_manifest_sha256": published.manifest_sha256,
             "selected_weights_sha256": published.weights_sha256,
         }
+        if self._evaluate_shots is not None:
+            out["cells_by_shot"] = cells_by_shot
+        return out
 
 
 def config_digest_of(mapping: Mapping[str, Any]) -> str:

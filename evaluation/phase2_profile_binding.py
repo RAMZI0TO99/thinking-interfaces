@@ -416,6 +416,7 @@ def load_cho_profile_b_episode(
     profile_b_artifact_sha256: str,
     profile_b_manifest_sha256: str,
     variant_config_sha256: str | None = None,
+    allow_frozen: bool = False,
 ) -> ChoProfileEpisode:
     """Return owned float32 Cho Profile B arrays in the audited episode's order.
 
@@ -425,9 +426,11 @@ def load_cho_profile_b_episode(
     session/run/index with equal labels; the saved episode is reconstructed
     before any Profile B row is selected. No subset override, scaling or fit.
     """
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
     root = root.resolve()
     config: dict[str, Any] = config_snapshot(protocol_config)
-    shots = validate_protocol(config)
+    shots = validate_protocol(config, allow_frozen=allow_frozen)
     if (
         catalog.dataset != "cho2017"
         or re.fullmatch(r"subject_(0[1-9]|[1-4][0-9]|5[0-2])", catalog.subject) is None

@@ -272,9 +272,9 @@ def load_execution_pins(root: Path, pins_path: Path, expected_sha256: str) -> di
     ceiling = tomllib.loads(ceiling_bytes.decode("utf-8"))
     if (
         type(ceiling.get("maximum_gradient_steps")) is not int
-        or ceiling["maximum_gradient_steps"] != 5253
+        or ceiling["maximum_gradient_steps"] < 1
     ):
-        raise ValueError("execution must preserve the 5,253-step engineering ceiling")
+        raise ValueError("execution requires a positive integer engineering gradient ceiling")
     sweep = tomllib.loads(sweep_bytes.decode("utf-8"))
     analysis = sweep.get("analysis")
     if (
@@ -476,6 +476,7 @@ def run_cho_execution_child(
         sweep_admission_snapshot,
     )
     from evaluation.phase2_pilot import TargetCaseExecutor
+    from evaluation.phase2_protocol import selection_gradient_ceiling
     from evaluation.phase2_runner import CaseRecorder, method_configuration
 
     admission = SweepAdmission.load(direct_path(root, contract["admission_path"]))
@@ -524,7 +525,7 @@ def run_cho_execution_child(
         profile_assets=route.labram_assets,
         profile_a_manifests={},
         labram_template=template,
-        maximum_gradient_steps=5253,
+        maximum_gradient_steps=selection_gradient_ceiling(root),
     )
     _contract_guard(root, contract)
     result = runner(

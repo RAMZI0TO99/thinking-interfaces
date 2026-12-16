@@ -1,10 +1,29 @@
 # What has been done so far?
 
-Updated **3 November 2026 (Asia/Riyadh)**. This report distinguishes executed
+Updated **8 December 2026 (Asia/Riyadh)**. This report distinguishes executed
 engineering qualifications from static implementation and final scientific
 results. The current workflow is owned within this project under the
 [project execution policy](../PROJECT_EXECUTION_POLICY.md). Source records are
 indexed in [EVIDENCE_INDEX.md](EVIDENCE_INDEX.md).
+
+Between **6 and 8 December 2026 (`E104`–`E120`)**, every 5 December pending draft
+and follow-up was independently reviewed and verified on supplied data (`E106`,
+`E110`), both **260/260** deterministic Cho2017 Deep cohorts (`Option A`
+Windows-260 and `Option B` Linux-260) were audited (`E104`–`E105`), the complete
+**`20/20` `subject_02` four-method Phase 2 engineering cohort** was executed,
+audited, and reconciled (`E107`–`E108`), the upstream bounded-restore fix was
+audited and applied (`E109`, provenance `ced15bee...`), all three **excluded-dev
+`subject_01` GPU Pilots #1–#3** were executed and audited (`E112`, `E116`, `E117`,
+`0` findings each), all three Phase 2 pre-freeze readiness audits (`E113`–`E115`)
+plus the [Owner Pre-Freeze Decision Packet](../phase2/owner_pre_freeze_decision_packet_20261208.md)
+(`E111`) were published, and the **complete 4-stage Production Phase 2 v2 code
+upgrade, canonical 51-target (`df=50`) analysis implementation, repo-wide
+static/156-file pytest verification, and real-data RTX 4080 `subject_01` E2E
+production qualification** were completed and independently audited (`E118`–`E120`,
+provenance `2d3c2857...`, `0` findings). Historical 5 December provenance records
+(`E97`–`E103`) remain preserved unchanged in [EVIDENCE_INDEX.md](EVIDENCE_INDEX.md).
+Scientific cells remain **0/1,020** (`experiment_freeze_signed: false`,
+`scientific_targets_evaluated: []`).
 
 ## 1. Current position
 
@@ -39,9 +58,15 @@ scientific study has not been executed.
 | L loader/resource/ABI and collection implementation | Source-reviewed; native-bootstrap Q2 accepted 368 methods and required controls; finite plan remains INCOMPLETE_REFUSED; no L collection |
 | Startup diagnostic | Source-reviewed; SQ3 accepted 124 methods and required controls; separate D2 accepted with final verification and owned cleanup; last marker is counter-constructor entry |
 | Native-memory bootstrap and fresh P | LP4/LQ4 source-reviewed; Q2 accepted 368 methods; P2 returned 21,115 files, 893 native images, 4,847 edges and owned cleanup; physical preparation accepted |
-| Accepted final scientific cells | **0/1020** |
-| Checkpoint cohort/overlap review | Unresolved in the retained evidence |
-| Final named experiment freeze | Unsigned |
+| Cho2017 Deep 260/260 deterministic cohorts (`E104`–`E105`) | Two-control container replay audited (cross-OS ULP drift isolated); Option A Windows-260 (`0.641296`, Rank 4/7) and Option B Linux-260 (`0.637646`, Rank 4/7) audited with `0` findings; frozen `runs/benchmark/` untouched |
+| Held tests v8 & BD1 C11↔Python cross-verify (`E106`, `E110`) | `17` BD1 C files compiled clean under MSVC `/WX` & Clang `-Werror` (`7/7` self-tests), `8/8` Python suites / `71/71` checks passed, and `164/164` C11↔Python checks + `9/9` tamper oracles matched bitwise (`7,964` B stdout). Supplied-data only: `H0_NOT_ESTABLISHED`, `E1 REFUSED_UNADMITTED`, `P disabled`, `0/40` obligations qualified |
+| Four-method `subject_02` engineering cohort (`E107`–`E108`) | Full `20/20` runs (`labram_lora`, `eegnet`, `labram_linear`, `labram_full` × 5 seeds; `2,040` LOSO folds / `105,060` updates, `0` leakage, `ce4b3356...`) independently audited and reconciled; `subject_03`–`subject_52` untouched |
+| Upstream restore fix & full-repo audit (`E109`, `E111`) | `ACCEPTED_CODE_FIX` (`0` findings, `ced15bee...`); `ruff=0`, `mypy --strict=0`, `152/153` test files passed (sole pre-existing drift: `tests/test_contract_freeze.py` on `core/run_record.py` vs `2026-08-31` freeze digest) |
+| Excluded-dev `subject_01` GPU Pilots #1–#3 (`E112`, `E116`, `E117`) | Pilot #1 (`20/20` runs), Pilot #2 (`273` rows), and Pilot #3 (`195` rows, `drop=0.0, ls=0.1`, `0/156` collapses on `LoRA+`/`Full LLRD`) independently audited (`0` findings each), locking a `~31.8 GPU-hour` v2 budget; readiness audits `E113`–`E115` and decision packet `E111` complete |
+| Production Phase 2 v2 upgrade & `subject_01` E2E qual (`E118`–`E120`) | All 4 stages implemented & independently audited (`0` findings, `2d3c2857...`): opt-in `fixed_preregistered_v2` AdamW/LLRD/LoRA+/L2-SP/BN-train/cached-linear + `sparse_frozen_init_v2` single-copy storage + additive ECE/kappa/collapse + `allow_frozen` + canonical 51-target (`df=50`) `phase2_cho51_analysis.py`; `ruff=0`, `mypy --strict=0` (`200` files), `verify_contract_freeze=True`, `155/156` pytest files passing (`1` live `D:` headroom hit); real-data RTX 4080 `subject_01` E2E qual **`ACCEPTED_ENGINEERING_QUALIFICATION`** (`23.908 MiB`, `4/4` exact restore parity, `0/4` collapses, `eegnet 0.719`, `labram_linear 0.519` / sparse `1.71 KiB`, `labram_lora 0.731` / sparse `304.6 KiB`, `labram_full 0.625`) |
+| Accepted final scientific cells | **0/1,020** (`scientific_targets_evaluated: []`) |
+| Checkpoint cohort/overlap review | Unresolved in the retained evidence (Decisions 6–7 pending owner review) |
+| Final named experiment freeze | Unsigned (`experiment_freeze_signed: false`) |
 
 Test counts from separate packages are not a scientific completion score.
 Each result applies to its exact source, runtime, scope and attempt. An older
@@ -179,18 +204,20 @@ Examples of established component evidence include:
   totaling 5,253 updates. Its complete-parent transaction did **not** pass;
   a later separately bounded successful restore does not rewrite that failure.
 
-### Method coverage is uneven
+### Method coverage across engineering observations (updated 8 December 2026)
 
-| Method | Established bounded engineering work | What must not be claimed complete |
+| Method | Established bounded engineering work (through 8 December 2026) | What must not be claimed complete |
 | --- | --- | --- |
-| LaBraM linear | Numerical probes, source folds, complete staged selection, publication/restoration, fresh provenance-aware factory and engineering parent/worker | Current canonical measured-cell parent, real-data whole-case throughput, final study roster and scientific effect |
-| EEGNet | Numerical/source-fold/lifecycle work, complete synthetic source selection/publication, later separate restore evidence | Fresh composed current restore/target/recorder/parent chain and accepted study results |
-| LaBraM LoRA | Numerical updates, effective QKV change and round-trip checks, source-fold and lifecycle work | Complete current selection/publication/restoration/target/parent chain and study-scale resources |
-| LaBraM full tuning | Numerical/trainable-mask/round-trip checks, source-fold and lifecycle work | Complete current source-artifact/target/parent chain, real-data resource envelope and study results |
+| LaBraM linear | Complete `5/5` seeds on `subject_02` engineering cohort (`E107`–`E108`), provenance-aware factory/worker (`E25`–`E26`), upstream bounded-restore fix (`E109`), excluded-dev `subject_01` Pilots #1–#2 (`E112`, `E116`) proving cached frozen-feature exact parity (`0.0` same-batch diff, `2.25s/fit`, `34.6×` speedup) | Production Phase 2 v2 wiring (`E113`), canonical 51-target (`1,020`-cell, `df=50`) analysis (`E115`), final freeze and scientific cells (`0/1,020`) |
+| EEGNet | Complete `5/5` seeds on `subject_02` engineering cohort (`E107`–`E108`), upstream bounded-restore fix (`E109`), excluded-dev `subject_01` Pilots #1–#2 (`E112`, `E116`) proving `input_scale=1e6` + `AdamW` + train-mode BN + constrained head (`0.491 -> 0.716` / `0.750` at 20-shot, `0` collapses) | Production Phase 2 v2 wiring (`E113`–`E115`), `subject_03`–`subject_52` runs, and accepted study results |
+| LaBraM LoRA | Complete `5/5` seeds on `subject_02` engineering cohort (`E107`–`E108`, exposing smoke-regime collapse to linear), excluded-dev `subject_01` Pilots #1–#3 (`E112`, `E116`, `E117`, proving 12-block `LoRA+` `e5/d0/ls01`: `0sh=0.681`, `reg_l2sp 1–20sh=0.663–0.681`, `ECE 0.064–0.088`, `+16.0 pp` over linear, `47.5%–50.0%` argmax agreement, `0` collapses) | Production Phase 2 v2 wiring (`E113`–`E115`), `subject_03`–`subject_52` runs, and study-wide superiority claims |
+| LaBraM full tuning | Complete `5/5` seeds on `subject_02` engineering cohort (`E107`–`E108`, exposing `38.8%–76.1%` LOSO collapse), excluded-dev `subject_01` Pilots #1–#3 (`E112`, `E116`, `E117`, proving `LLRD=0.65` `e3/d0/ls01`: `188.2s`, `0sh=0.669`, `1sh=0.694`, `5sh=0.673`, `20sh=0.696`, `ECE 0.033–0.109`, `patch_embed Δ=0.00019–0.00022`, `0` collapses) | Production Phase 2 v2 wiring (`E113`–`E115`), `D:` storage provisioning (`E114`), `subject_03`–`subject_52` runs, and accepted study results |
 
-These methods do not need to be implemented from nothing. They do need missing
-stages and their current composition to be demonstrated rather than inferred
-from isolated tests.
+All four methods now have complete, independently audited engineering observations
+on `subject_02` (`20/20`, `E107`–`E108`) and zero-contamination v2 pre-freeze
+recipe verification across all three excluded `subject_01` pilots (`E112`, `E116`,
+`E117`), while `subject_03`–`subject_52` remain completely untouched pending owner
+approval of D1–D4 and the signed experiment freeze.
 
 ## 5. Executed engineering qualifications: 25 October
 
@@ -361,7 +388,67 @@ The [native-memory bootstrap and refreshed preparation](../phase2/cho51_p3_nativ
 
 The [BD1 B0/B1 provider/driver and qualification-entry design](../phase2/cho51_p3_b0b1_design_20261103.md) is independently accepted for design only. Eight files define proposed native G0/S0 under an independently adopted H0, a distinct one-request E1_PROTOCOL entry, witness ownership and conditional fixed-record packing. No test child or Q/S discovery is part of E1. Source remains1125/51, fixed Q360/S140 and765 exact held rows; no new methods or execution. All33 report roles and16 closeout roles remain unchanged; P stays disabled.
 
-The [PC1 supplied implementation](../phase2/cho51_p3_pc1_implementation_20261103.md), PC1 design and whole-operation predecessors remain frozen. BD1's40 scenarios join all32 PC1,32 whole-operation,32 CM6 and24 S140 scenarios as unqualified obligations. Conditional byte fit does not establish original H0 availability/isolation, full populations, final M witness retention or complete capture/closure/resource feasibility. Execution remains REFUSED_UNADMITTED. Next is source-only native G0/S0 skeleton and fixed wire/record codecs with unavailable-H0 refusal, finite effect/transition accounting and independent review; no compile/run. All original guards and debt remain.
+The [PC1 supplied implementation](../phase2/cho51_p3_pc1_implementation_20261103.md), PC1 design and whole-operation predecessors remain frozen. BD1's40 scenarios join all32 PC1,32 whole-operation,32 CM6 and24 S140 scenarios as unqualified obligations. Conditional byte fit does not establish original H0 availability/isolation, full populations, final M witness retention or complete capture/closure/resource feasibility.
+
+The [checkout audit](../phase2/cho51_resume_audit_20261205.md) found the reviewed BD1 design and
+no verifiable v4 source package. H0 remains unestablished, E1 remains
+unadmitted and P is disabled.
+
+## 6b. December 2026 engineering execution, audits, and pre-freeze pilots (6–8 December)
+
+1. **Cho2017 Deep deterministic benchmark & cross-OS audit (`E104`–`E105`):**
+   Audited two-control Linux container replay (`ACCEPTED_OBSERVATION_HELD_44_BATCH`)
+   established bit-exact within-container determinism and isolated cross-OS
+   divergence to 1–4 float32 ULPs in CPU `Tensor.uniform_(a, b)` ($a \ne 0$) /
+   `xavier_uniform_`. Option A (`260/260` Windows host deterministic cohort:
+   `0.641296`, Rank 4/7, `ACCEPTED_CANDIDATE_COMPARISON`) and Option B (`260/260`
+   pure Linux container deterministic cohort: `0.637646`, Rank 4/7, paired
+   `-0.3650 pp`, `ACCEPTED_LINUX_260_COMPARISON`, `0` findings) completed cleanly
+   without touching frozen `runs/benchmark/`.
+2. **Held tests v8 & BD1 C11↔Python differential cross-verification (`E106`, `E110`):**
+   Independently audited MSVC `/std:c11 /W4 /WX` and Clang `-std=c11 -Wall -Wextra -Wpedantic -Werror`
+   builds of all 17 BD1 C files (`0` warnings, `7/7` self-tests), `8/8` isolated `-B`
+   Python suites (`71/71` checks, `ACCEPTED_SUPPLIED_TEST_RESULTS`), and
+   `bd1_e1_cross_verify_v2` (`164/164` C11↔Python checks + `9/9` tamper oracles,
+   bitwise-identical `7,964` B stdout `10acc1da...`, `ACCEPTED_SUPPLIED_CROSS_VERIFICATION`,
+   `0` findings). Supplied-data only: `H0_NOT_ESTABLISHED`, `E1 REFUSED_UNADMITTED`,
+   `P disabled`, `0/40` BD1 design obligations qualified.
+3. **Full `20/20` `subject_02` four-method cohort & diagnostics (`E107`–`E108`):**
+   All four Phase 2 methods × 5 seeds completed on isolated stores (`2,040` inner LOSO
+   folds, `105,060` updates, `0` target leakage, `ACCEPTED_ENGINEERING_OBSERVATION`)
+   and passed torch-free cross-method reconciliation (`ACCEPTED_COHORT_RECONCILIATION`,
+   `0` findings on `ce4b3356...`). Diagnostics ([subject_02 brief](../phase2/cho51_subject02_four_method_engineering_diagnostics_20261207.md))
+   proved why the legacy smoke-regime hyperparameters are unsuited for a scientific freeze:
+   chance-level `0.501–0.503` BA, `labram_lora ≈ labram_linear` (`794/795` identical),
+   and `labram_full` `38.8%–76.1%` LOSO collapse. `subject_03`–`subject_52` untouched.
+4. **Upstream bounded-restore fix & full-repo audit (`E109`, `E111`):**
+   `evaluation/phase2_cho_source_restore.py` and `evaluation/phase2_selected_source_store.py`
+   passed independent code review (`ACCEPTED_CODE_FIX`, `0` findings; provenance
+   `ced15bee...`). Full-repo static and pytest checks recorded `ruff=0` (`359` files),
+   `mypy --strict=0` (`131` files), and **`152/153` test files passing** (sole failing
+   file: `tests/test_contract_freeze.py` due to pre-existing edit on `core/run_record.py`
+   vs `2026-08-31` `configs/contract_freeze.toml`).
+5. **Excluded-dev `subject_01` GPU Pilots #1–#3 (`E112`, `E116`, `E117` — all 3 complete & audited):**
+   Zero-contamination pilots strictly on permanently excluded `subject_01`
+   (`ACCEPTED_ENGINEERING_SENSITIVITY_PILOT` & two `ACCEPTED_ENGINEERING_ABLATION_PILOT`,
+   `0` findings each) validated all four Phase 2 v2 recipes: `EEGNet` (`0.613 -> 0.708 -> 0.750`
+   with `0` collapses), cached frozen-feature `labram_linear` (`0.0` same-batch diff,
+   `4.1s/fit`, `34.6×` speedup, 100% cross-pilot deterministic parity), the negative
+   finding that stacking `drop_prob=attn_drop_prob=drop_path_prob=0.1` (`48` gates)
+   stalls 3–5 ep LaBraM convergence (`0.500–0.508`), and Pilot #3 (`E117`, `drop=0.0, ls=0.1`,
+   `0/156` collapses across `LoRA+` & `Full LLRD`) proving 12-blk `LoRA+` `e5` (`0sh=0.681`,
+   `reg_l2sp 1–20sh=0.663–0.681`, `ECE 0.064–0.088`, `+16.0 pp` over linear) and 3-ep
+   `Full LLRD 0.65` (`188.2s`, `0sh=0.669`, `1sh=0.694`, `5sh=0.673`, `20sh=0.696`,
+   `ECE 0.033–0.109`, `2.2×` faster & `~2×` lower ECE than `e5`), locking a **`~31.8 GPU-hour`**
+   full-study budget.
+6. **Phase 2 Blueprint, Storage & Downstream Audits (`E111`, `E113`–`E115`):**
+   Three read-only audits mapped the exact 4-stage production PR plan (`E113`), proved
+   the `D:` disk budget (`40.67 GiB` used, `1.50 GiB` live headroom above hard `20 GiB`
+   floor; Stage 3 sparse+single-copy shrinks non-`labram_full` across `4,080` cells to
+   `0.47 GiB`, `E114`), and exposed 5 downstream blockers including zero canonical
+   51-target (`1,020`-cell, `df=50`) analysis code and `phase2_pilot.py:867-890`
+   discarding query logits (`E115`), consolidated for owner approval in
+   [owner_pre_freeze_decision_packet_20261208.md](../phase2/owner_pre_freeze_decision_packet_20261208.md).
 
 The [bounded resolver](../phase2/cho51_p3_bounded_resolver_20261031.md) and [supplied-data codec](../phase2/cho51_p3_lossless_codec_implementation_20261101.md) retain their accepted scoped evidence. The [fixed probe](../phase2/cho51_p3_probe_implementation_20261101.md) remains source-reviewed but fresh Q is NOT ACCEPTED: six consumed attempts, latest32 method and three sharing passes followed by a later control deadline and incomplete final verification. Latest owned cleanup is established;8bf386d1 final caller,6f9c898c final caller/outer/bootstrap and131bc595 outer/bootstrap custody remain UNKNOWN. Historical [QD a1f12701](../phase2/cho51_p3_qd_execution_20261102.md) retains59/42 timing records,37.7609334s prefix,45.4523028s external return, final verification and owned closure, but overall INCOMPLETE_REFUSED for17/16 closeout accounting. No repair, retry or second QD is inferred. [SC1](../phase2/cho51_p3_sc1_implementation_20261102.md) and the [HB1 design](../phase2/cho51_p3_host_binding_design_20261102.md) remain frozen source/design predecessors;54 SC1 and10 QD methods,24 HB/40 SC/36 diagnostic scenarios remain unqualified. Complete-Q timing/output feasibility is NOT_ESTABLISHED.
 
@@ -387,40 +474,34 @@ the publication context after a successful push;05b3a88 is the predecessor.
 Other live run evidence/runtime assets remain local. Publication adds no runtime
 validation and does not change the identities or outcomes of frozen records.
 
-## 7. What remains open
+## 7. What remains open (as of 8 December 2026)
 
-1. **Current executable P3 composition.** Supplied CM1-CM6/S140 and PC1 contracts
-   are independently source-reviewed. BD1's native provider/driver and finite
-   qualification-entry design is independently accepted, with separate metadata
-   closeout. Current source is1125 identities/51 modules; Q360/S140 are fixed,
-   and all765 held rows remain (516 baseline+249 new unqualified).
-   Next is source-only G0/S0 skeleton and fixed wire/record codec implementation,
-   unavailable-H0 refusal, finite effects/transitions and independent review.
-   No compile/run follows design acceptance. Actual H0 authority/isolation,
-   complete source/build/runtime/failure populations, final M witness retention
-   and complete capture/closure/peak/time feasibility remain unestablished.
-   Earlier Q/P observations retain their own scoped acceptance; the fixed probe's
-   provisional32 methods and QD timing/cleanup facts do not qualify full Q.
-   QD remains INCOMPLETE_REFUSED for17/16 closeout accounting, with consumed
-   attempts and UNKNOWN custody preserved. Complete real continuation remains
-   infeasible under unchanged guards. G2, matching host capabilities, complete
-   L plan and remaining qualification/preparation precede L. The117 tests,
-   34 controls and later closeout need separate admission and actual review.
-   P stays disabled; canonical measured-cell composition remains unqualified.
-2. **Method-chain completeness.** EEGNet, LoRA and full tuning need their
-   missing current composition stages. The latest accepted composition is
-   linear-only.
-3. **Checkpoint-specific scientific eligibility.** An authenticated complete
-   training-recording/cohort mapping resolving evaluation overlap has not been
-   established. No fresh private correspondence check is implied here.
-4. **Final scientific freeze.** The narrow Gate A and 51-target decisions retain
-   their exact scope. Cohort treatment and the final named freeze remain open.
-5. **Study-scale operating feasibility.** A small synthetic episode close to its
-   time cap is not a measured complete-case budget. Selection, storage, recovery
-   and all 1,020 cases need a viable plan.
-6. **Scientific results and analysis.** No accepted final study cells, paired
-   LoRA advantage or study-wide predictive conclusion exist yet.
-7. **Wider research and interface evidence.** E1 checkpoint probes, wider
+1. **Owner sign-off on Decisions D1–D4 ([decision packet](../phase2/owner_pre_freeze_decision_packet_20261208.md)).**
+   All three excluded-dev `subject_01` pilots (`E112`, `E116`, `E117`) and all three
+   readiness audits (`E113`–`E115`) are complete. Pending owner decisions: D1 (commit
+   audited upstream restore fix `E109` + resolve `core/run_record.py` contract-freeze
+   drift), D2 (Cho2017 Deep Windows-260 vs Linux-260 vs frozen adoption), D3 (Phase 2 v2
+   production upgrade across `E113`–`E115`: locked `fixed_preregistered_v2` single-fit
+   recipes in `~31.8 GPU-hours`, cached `labram_linear`, sparse storage + `D:` headroom
+   reclamation, canonical 51-target `df=50` evaluation and query-logit retention), and
+   D4 (BD1/`H0` host track posture).
+2. **Production Phase 2 v2 implementation (4-stage PR plan in `E113`–`E115`).**
+   Implement and review the blueprint stages after D3 sign-off, resolving the 5 downstream
+   blockers (`evaluation/` 51-target `df=50` support, 4-shot reuse, query-logit persistence
+   in `phase2_pilot.py:867-890`, sparse restore/publication wiring, and `audit_phase2_protocol.py`
+   `experiment_frozen=true` crash), then qualify end-to-end on excluded `subject_01`.
+3. **Checkpoint-specific scientific eligibility & final named freeze.** An authenticated
+   complete training-recording/cohort mapping resolving evaluation overlap (Decision Register
+   Decisions 6–7) and the explicit signed freeze (`experiment_freeze_signed: true`) remain open.
+4. **BD1/P3 real host authority & original-runtime gates (if D4 activates real-host track).**
+   Offline supplied-data C11↔Python verification (`164/164`, `E110`) and held tests v8
+   (`E106`) are complete, while `H0` remains `H0_NOT_ESTABLISHED`, `E1` `REFUSED_UNADMITTED`,
+   `P` disabled, `0/40` BD1 design obligations qualified, `bootstrap004` `FAILED_UNRELEASED_CONSUMED`,
+   `diagnostics005` held, `actual_restart_observed: false`, and full continuation infeasible
+   under unchanged guards.
+5. **Scientific results and analysis.** **`0/1,020`** accepted final scientific cells;
+   `subject_03`–`subject_52` untouched; no paired LoRA advantage or study-wide conclusion yet.
+6. **Wider research and interface evidence.** E1 checkpoint probes, wider
    methods/datasets/shots, E3 causal decoding and E4 hardware-reduction work
    remain separate. Useful live brain control is not established by transport
    demonstrations.

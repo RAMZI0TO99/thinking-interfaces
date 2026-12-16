@@ -1,5 +1,58 @@
 # Phase II execution decisions
 
+## Owner adoption and signed Phase II Cho51 v2 scientific freeze, 8 December 2026
+
+Following completion and independent audit (`0` findings) of the 4-stage Production
+Phase II v2 upgrade (`E118`–`E119`) and real-data RTX 4080 `subject_01` end-to-end
+qualification (`E120`, `ACCEPTED_ENGINEERING_QUALIFICATION`), the project owner
+directly signed off four binding decisions (`19:33+03:00`, recorded verbatim in
+[cho51_v2_scientific_freeze_20261208.md](cho51_v2_scientific_freeze_20261208.md)
+and [cho51_v2_scientific_freeze_20261208.json](cho51_v2_scientific_freeze_20261208.json)):
+
+1. **Signed Scientific Freeze & 4-Shot Scope (`D3`, `experiment_freeze_signed = true`):**
+   Ratified dedicated frozen scientific configurations
+   [protocol_cho51_v2_frozen.toml](../../configs/phase2/protocol_cho51_v2_frozen.toml)
+   (`file_sha256=528c5230...`, `experiment_frozen = true`, `inner_validation = "fixed_preregistered_v2"`),
+   [methods_cho51_v2_frozen.toml](../../configs/phase2/methods_cho51_v2_frozen.toml)
+   (`file_sha256=d62c3515...`, 4/4 bit-exact match with qualified `E120` recipes), and
+   [analysis_cho51_v2_frozen.toml](../../configs/phase2/analysis_cho51_v2_frozen.toml)
+   (`file_sha256=1d50cdc1...`), while leaving historical unfrozen
+   [configs/phase2/protocol.toml](../../configs/phase2/protocol.toml) (`d8b56cdb...`)
+   untouched for legacy test continuity. Scope covers all 51 adopted targets
+   (`subject_02`–`subject_52`, `df = 50`; `subject_01` permanently excluded as outer target)
+   × 4 methods × 5 seeds × 4 nested shots `[1, 5, 10, 20]` = **`4,080` cells**
+   via single `fixed_preregistered_v2` source fits reused across all 4 shots (`1,020` fits).
+   Primary confirmatory superiority contrast remains 5-shot `labram_lora - labram_linear`
+   (one-sided Pratt Wilcoxon, `alpha = 0.05`, positive exact mean required); empty secondary
+   superiority family; 1/10/20-shot curves and all other method pairs are descriptive.
+   `scientific_mode` remains `"exploratory"`, `gate_a_signed` remains `false`, and
+   `0 / 4,080` scientific cells are completed at freeze signing.
+2. **Decisions 6–7 Checkpoint Pretraining-Overlap Disclosure:** Pretraining overlap between
+   `labram-base` and Cho2017 / BCI IV 2a is **unverified**, and PhysioNet MMIDB is **known
+   to be included in LaBraM pretraining**. This is formally disclosed on the freeze record
+   and all downstream outputs; zero pretraining independence is claimed.
+3. **Local Audited Commit (`D1`) & Cho2017 Deep Adoption (`D2`):** Authorized a **local-only
+   git commit** (no push) of the explicit audited Phase II bounded-restore + v2 + freeze
+   file list, excluding all pre-existing unrelated working-tree edits/deletions. Closed
+   Phase 1 Cho2017 Deep by adopting **Option A (Windows-260, `0.641296`, Rank 4/7)** for
+   the canonical 1,820-record table plus **Option B (Linux-260, `0.637646`, Rank 4/7)** as
+   a cross-OS numerical-sensitivity appendix, pinning one Windows `.venv` RTX 4080 runtime
+   for Phase II science.
+4. **Disk Headroom & BD1/`H0` Hold (`A1`, `D4`):** Owner freed external space on `D:`
+   (`24.215 GiB` free at sign-off); `R1`–`R7` inside `pro3` are **not** deleted, and all
+   unchanged repo machine guards (`configs/base.toml`: `20.0 GiB` free disk, `8,192 MiB`
+   total GPU VRAM; `phase2_pilot.py`: `4.0 GiB` free host RAM; `configs/runtime_limits.toml`:
+   `80 °C` pause / `76 °C` resume; `source_checkpoint.py`: `1 GiB` free VRAM headroom) remain
+   intact alongside stricter scientific launcher pre-fit gates (`>= 6,144 MiB` free VRAM,
+   `<= 80 °C`) via method-ordered resumable tranches (`labram_linear` → `eegnet` →
+   `labram_lora` → `labram_full`). Native BD1/`H0` & P3 remain held at the verified
+   supplied-data milestone (`164/164` differential cross-verification); all BD1 non-claims
+   (`H0_NOT_ESTABLISHED`, `E1 REFUSED_UNADMITTED`, `P disabled`, `bootstrap004`
+   `FAILED_UNRELEASED_CONSUMED`, `diagnostics005` unactivated, `actual_restart_observed: false`,
+   `0/40` native BD1 obligations) remain verbatim in force.
+
+Older sections below retain their dated authority and historical record.
+
 ## Current successor scope decision, 13 October 2026
 
 The owner directly answered **Adopt 51 targets (Recommended)** to the exact

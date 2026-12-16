@@ -18,6 +18,11 @@ from numpy.typing import NDArray
 from sklearn.exceptions import ConvergenceWarning  # type: ignore[import-untyped]
 from torch import nn
 
+from adaptation.v2_training import (
+    SupportPolicyV2,
+    build_adamw_param_groups,
+    l2_sp_penalty,
+)
 from core.config import config_digest, config_snapshot
 from evaluation.alignment import EuclideanAlignment
 from evaluation.baselines import TangentSpaceLogistic
@@ -136,11 +141,15 @@ class BCIAnchorManifestRunner:
         outer_target: str,
         eegnet_source: nn.Module | None = None,
         validation_subject: str | None = None,
+        allow_frozen: bool = False,
     ) -> None:
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
         self._root = root.resolve()
         config: dict[str, Any] = config_snapshot(protocol_config)
         self._config = config
-        self._shots = validate_protocol(self._config)
+        self._allow_frozen = allow_frozen
+        self._shots = validate_protocol(self._config, allow_frozen=allow_frozen)
         self._selection = source_selection(catalogs, target=outer_target)
         if not verify_envelope(
             selection_record, kind="source_selection", expected_payload=asdict(self._selection)
@@ -210,7 +219,10 @@ class BCIAnchorManifestRunner:
             )
         if self._selection.dataset == "cho2017":
             return load_cho_profile_a_subject(
-                self._root, self._config, self._catalogs[subject]
+                self._root,
+                self._config,
+                self._catalogs[subject],
+                **({"allow_frozen": True} if self._allow_frozen else {}),
             )
         from evaluation.phase2_cho_profile_a import load_mmidb_profile_a_subject
 
@@ -225,9 +237,18 @@ class BCIAnchorManifestRunner:
         record: Mapping[str, Any],
         shots: int,
         settings: EEGNetAnchorSettings | EATangentAnchorSettings,
+        *,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> AnchorPrediction:
         if not isinstance(settings, (EEGNetAnchorSettings, EATangentAnchorSettings)):
             raise ValueError("explicit anchor settings required")
+        if v2_support is not None:
+            if not isinstance(v2_support, SupportPolicyV2):
+                raise ValueError("v2_support must be a SupportPolicyV2 instance")
+            if not isinstance(settings, EEGNetAnchorSettings):
+                raise ValueError("v2_support is only supported for EEGNetAnchorSettings")
+            if v2_support.lora_b_lr_multiplier != 1.0:
+                raise ValueError("lora_b_lr_multiplier != 1.0 is invalid for EEGNet support")
         if isinstance(settings, EEGNetAnchorSettings) and self._eegnet is None:
             raise ValueError("EEGNet source template required")
         catalog = self._catalogs[subject]
@@ -257,35 +278,91 @@ class BCIAnchorManifestRunner:
             assert self._eegnet is not None
             if state_digest(self._eegnet) != self._source_sha:
                 raise ValueError("owned EEGNet source changed")
-            model = copy.deepcopy(self._eegnet).eval().requires_grad_(True)
-            selected = list(model.parameters())
+            model = copy.deepcopy(self._eegnet).eval()
+            if v2_support is not None and v2_support.support_scope == "head_only":
+                model.requires_grad_(False)
+                for name, param in model.named_parameters():
+                    if name.startswith("final_layer."):
+                        param.requires_grad_(True)
+            else:
+                model.requires_grad_(True)
+            trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
+            if not trainable_names:
+                raise ValueError("no trainable EEGNet support parameters selected")
+            selected = [p for p in model.parameters() if p.requires_grad]
+            frozen = {
+                n: v.detach().clone()
+                for n, v in model.state_dict().items()
+                if n not in set(trainable_names)
+            }
             inputs = torch.from_numpy(support).mul(settings.input_scale)
-            optimizer = torch.optim.SGD(selected, lr=settings.learning_rate)
+            target_tensor = torch.from_numpy(labels)
+            if v2_support is None:
+                optimizer: torch.optim.Optimizer = torch.optim.SGD(
+                    selected, lr=settings.learning_rate
+                )
+                total_steps = settings.steps
+                anchor_params: dict[str, torch.Tensor] = {}
+                label_smoothing = 0.0
+                query_batch = settings.query_batch_size
+            else:
+                total_steps = v2_support.steps
+                anchor_params = {
+                    n: p.detach().clone()
+                    for n, p in model.named_parameters()
+                    if p.requires_grad
+                }
+                label_smoothing = v2_support.label_smoothing
+                query_batch = v2_support.query_batch_size
+                if v2_support.optimizer == "adamw":
+                    groups = build_adamw_param_groups(
+                        model,
+                        base_lr=v2_support.learning_rate,
+                        weight_decay=v2_support.weight_decay,
+                    )
+                    optimizer = torch.optim.AdamW(groups, betas=v2_support.betas)
+                else:
+                    optimizer = torch.optim.SGD(
+                        selected,
+                        lr=v2_support.learning_rate,
+                        weight_decay=v2_support.weight_decay,
+                    )
             losses = []
-            for _ in range(settings.steps):
+            for _ in range(total_steps):
                 optimizer.zero_grad(set_to_none=True)
-                loss = nn.functional.cross_entropy(model(inputs), torch.from_numpy(labels))
+                loss = nn.functional.cross_entropy(
+                    model(inputs), target_tensor, label_smoothing=label_smoothing
+                )
+                if v2_support is not None and v2_support.l2_sp_lambda > 0.0:
+                    loss = loss + l2_sp_penalty(
+                        model, anchor_params, l2_sp_lambda=v2_support.l2_sp_lambda
+                    )
                 if not torch.isfinite(loss):
                     raise ValueError("nonfinite EEGNet support loss")
                 loss.backward()  # type: ignore[no-untyped-call]
                 if any(p.grad is None or not torch.isfinite(p.grad).all() for p in selected):
                     raise ValueError("missing or nonfinite EEGNet gradient")
+                if v2_support is not None and v2_support.grad_clip_norm is not None:
+                    torch.nn.utils.clip_grad_norm_(selected, v2_support.grad_clip_norm)
                 optimizer.step()
                 if any(not torch.isfinite(p).all() for p in selected):
                     raise ValueError("nonfinite EEGNet parameter")
                 losses.append(float(loss.detach()))
             optimizer.zero_grad(set_to_none=True)
+            final_state = model.state_dict()
+            if any(not torch.equal(v, final_state[n]) for n, v in frozen.items()):
+                raise ValueError("EEGNet support changed a frozen parameter or buffer")
             fitted_sha = state_digest(model)
             with torch.inference_mode():
                 probabilities = (
                     torch.cat(
                         [
                             model(
-                                torch.from_numpy(queries[i : i + settings.query_batch_size]).mul(
+                                torch.from_numpy(queries[i : i + query_batch]).mul(
                                     settings.input_scale
                                 )
                             ).softmax(1)
-                            for i in range(0, len(queries), settings.query_batch_size)
+                            for i in range(0, len(queries), query_batch)
                         ]
                     )
                     .numpy()
@@ -295,11 +372,16 @@ class BCIAnchorManifestRunner:
                 raise ValueError("EEGNet query inference changed model state")
             fit = {
                 "support_losses": losses,
-                "trainable_names": [n for n, _ in model.named_parameters()],
+                "trainable_names": trainable_names,
                 "trainable_parameters": sum(p.numel() for p in selected),
-                "normalization": "all_modules_eval_affine_trainable_buffers_frozen",
+                "normalization": (
+                    "all_modules_eval_head_only_buffers_frozen"
+                    if v2_support is not None and v2_support.support_scope == "head_only"
+                    else "all_modules_eval_affine_trainable_buffers_frozen"
+                ),
                 "source_fit_performed": False,
                 "target_alignment": "none",
+                **({"v2_support_policy": asdict(v2_support)} if v2_support is not None else {}),
             }
             method = "eegnet"
             source_sha = self._source_sha
@@ -390,6 +472,7 @@ class BCIAnchorManifestRunner:
         *,
         shots_per_class: int,
         settings: EEGNetAnchorSettings | EATangentAnchorSettings,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> AnchorPrediction:
         if self._validation is not None:
             raise ValueError("outer-target prediction is unavailable during inner validation")
@@ -399,6 +482,7 @@ class BCIAnchorManifestRunner:
             episode_record,
             shots_per_class,
             settings,
+            v2_support=v2_support,
         )
 
     def predict_validation(
@@ -407,9 +491,15 @@ class BCIAnchorManifestRunner:
         *,
         shots_per_class: int,
         settings: EEGNetAnchorSettings | EATangentAnchorSettings,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> AnchorPrediction:
         if self._validation is None:
             raise ValueError("this runner has no inner-validation subject")
         return self._predict(
-            self._validation, "inner_validation", episode_record, shots_per_class, settings
+            self._validation,
+            "inner_validation",
+            episode_record,
+            shots_per_class,
+            settings,
+            v2_support=v2_support,
         )

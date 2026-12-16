@@ -28,7 +28,7 @@ from evaluation.phase2_protocol import (
     source_selection,
 )
 from evaluation.phase2_records import verify_envelope
-from evaluation.phase2_runner import CasePlan
+from evaluation.phase2_runner import CasePlan, validate_cho_v2_policies
 from scripts.audit_phase2_protocol import validate_protocol
 
 CHO_METHODS = frozenset({"labram_linear", "labram_lora", "labram_full", "eegnet"})
@@ -348,6 +348,306 @@ def _fit(
     return fitted
 
 
+def _parse_v2_source_policy(raw: Any) -> Any:
+    from adaptation.v2_training import SourceTrainingPolicyV2
+
+    mapping = _mapping(raw, "v2 source training policy")
+    kwargs = dict(mapping)
+    if isinstance(kwargs.get("betas"), list):
+        kwargs["betas"] = tuple(kwargs["betas"])
+    try:
+        policy = SourceTrainingPolicyV2(**kwargs)
+    except TypeError as error:
+        raise ValueError("invalid v2_source_policy fields") from error
+    if config_digest(asdict(policy)) != config_digest(mapping):
+        raise ValueError("v2_source_policy differs from canonical schema")
+    return policy
+
+
+def _parse_v2_support_policy(raw: Any) -> Any:
+    if raw is None:
+        return None
+    from adaptation.v2_training import SupportPolicyV2
+
+    mapping = _mapping(raw, "v2 support policy")
+    kwargs = dict(mapping)
+    if isinstance(kwargs.get("betas"), list):
+        kwargs["betas"] = tuple(kwargs["betas"])
+    try:
+        policy = SupportPolicyV2(**kwargs)
+    except TypeError as error:
+        raise ValueError("invalid v2_support_policy fields") from error
+    if config_digest(asdict(policy)) != config_digest(mapping):
+        raise ValueError("v2_support_policy differs from canonical schema")
+    return policy
+
+
+def _expected_v2_steps(
+    *,
+    method: str,
+    training_subjects: tuple[str, ...],
+    catalog_by_subject: Mapping[str, TrialCatalog],
+    policy: Any,
+) -> tuple[int, int, int]:
+    total_trials = sum(len(catalog_by_subject[s].trial_ids) for s in training_subjects)
+    if total_trials < policy.batch_size:
+        raise ValueError("v2 source batch exceeds total pooled source trial count")
+    if method == "eegnet":
+        n_full, rem = divmod(total_trials, policy.batch_size)
+        min_tail = 2 if policy.bn_mode == "train" else 1
+        steps_per_epoch = n_full + (1 if rem >= min_tail else 0)
+        trials_per_epoch = (
+            total_trials if rem >= min_tail else total_trials - rem
+        )
+    else:
+        steps_per_epoch = math.ceil(total_trials / policy.batch_size)
+        trials_per_epoch = total_trials
+    return policy.epochs * steps_per_epoch, steps_per_epoch, trials_per_epoch
+
+
+_V2_EPOCH_SUMMARY_KEYS = frozenset({
+    "epoch", "steps", "trials_seen", "mean_loss", "final_lr_multiplier", "state_sha256_after",
+})
+_V2_EEGNET_OPT_KEYS = frozenset({
+    "name", "learning_rate", "weight_decay", "betas", "fresh",
+})
+_V2_LABRAM_OPT_KEYS = frozenset({
+    "name", "learning_rate", "head_learning_rate", "weight_decay", "betas",
+    "layer_decay", "lora_b_lr_multiplier", "fresh",
+})
+
+
+def _validate_v2_fit_runtime(
+    raw: Any, *, contract_runtime: Mapping[str, Any]
+) -> None:
+    fit_rt = _mapping(raw, "v2 fit_runtime")
+    device = contract_runtime.get("device")
+    base_keys = {
+        "python", "torch", "numpy", "braindecode", "device", "dtype",
+        "torch_threads", "deterministic_algorithms",
+    }
+    cuda_keys = {
+        "cuda", "cudnn", "gpu_name", "gpu_capability", "matmul_tf32",
+        "cudnn_tf32", "cudnn_benchmark", "cudnn_deterministic",
+    }
+    expected_keys = base_keys | (cuda_keys if device == "cuda:0" else set())
+    if (
+        set(fit_rt) != expected_keys
+        or fit_rt.get("device") != device
+        or fit_rt.get("dtype") != "float32"
+        or type(fit_rt.get("torch_threads")) is not int
+        or fit_rt["torch_threads"] < 1
+        or type(fit_rt.get("deterministic_algorithms")) is not bool
+        or any(
+            fit_rt.get(name) != contract_runtime.get(name)
+            for name in ("python", "torch", "numpy", "braindecode")
+        )
+    ):
+        raise ValueError("v2 fit_runtime schema or dependency versions differ")
+    if device == "cuda:0":
+        capability = fit_rt.get("gpu_capability")
+        if (
+            not isinstance(fit_rt.get("cuda"), str)
+            or not fit_rt["cuda"]
+            or (
+                fit_rt.get("cudnn") is not None
+                and (type(fit_rt["cudnn"]) is not int or fit_rt["cudnn"] < 1)
+            )
+            or not isinstance(fit_rt.get("gpu_name"), str)
+            or not fit_rt["gpu_name"]
+            or not isinstance(capability, list)
+            or len(capability) != 2
+            or any(type(v) is not int or v < 0 for v in capability)
+            or capability[0] < 1
+            or fit_rt.get("matmul_tf32") is not False
+            or fit_rt.get("cudnn_tf32") is not False
+            or fit_rt.get("cudnn_benchmark") is not False
+            or fit_rt.get("cudnn_deterministic") is not True
+        ):
+            raise ValueError("v2 CUDA fit_runtime failed deterministic FP32 checks")
+
+
+def _fit_v2(
+    raw: Any,
+    *,
+    candidate: Mapping[str, Any],
+    training_subjects: tuple[str, ...],
+    catalog_by_subject: Mapping[str, TrialCatalog],
+    episodes: Mapping[str, EpisodeManifest],
+    assets: Mapping[str, Any],
+    seed: int,
+    method: str,
+    contract_v2_source: Mapping[str, Any],
+    contract_runtime: Mapping[str, Any],
+) -> tuple[str, int]:
+    from adaptation.v2_training import cosine_warmup_lr_multiplier
+
+    fit = _mapping(raw, "v2 final source fit")
+    source_settings = _mapping(candidate["source"], "candidate source settings")
+    policy = _parse_v2_source_policy(contract_v2_source)
+    if (
+        fit.get("candidate") != candidate["name"]
+        or fit.get("candidate_sha256") != config_digest(candidate)
+        or fit.get("selection_policy") != "fixed_preregistered_v2"
+        or fit.get("validation_subject") is not None
+        or fit.get("training_subjects") != list(training_subjects)
+        or fit.get("settings") != source_settings
+        or not isinstance(fit.get("v2_source_policy"), Mapping)
+        or config_digest(fit["v2_source_policy"]) != config_digest(contract_v2_source)
+        or fit.get("engineering_only") is not True
+        or fit.get("history_scope") != "epoch_boundary_summaries_v2"
+        or fit.get("steps") != []
+    ):
+        raise ValueError("v2 source fit differs from candidate, policy or permitted subjects")
+    seed_field = "seed" if method == "eegnet" else "head_and_sampling_seed"
+    if fit.get(seed_field) != seed or type(fit.get(seed_field)) is not int:
+        raise ValueError("v2 source fit seed differs")
+    identities = _mapping(fit.get("input_identities"), "v2 source input identities")
+    if set(identities) != set(training_subjects):
+        raise ValueError("v2 source fit input identities differ from permitted subjects")
+    for subject in training_subjects:
+        identity = _mapping(identities[subject], "source input identity")
+        catalog = catalog_by_subject[subject]
+        if identity.get("catalog_sha256") != catalog.sha256:
+            raise ValueError("v2 source fit input differs from catalog")
+        if method == "eegnet":
+            if identity.get("artifact_sha256") != catalog.artifact_sha256:
+                raise ValueError("EEGNet v2 source fit input differs from Profile A catalog")
+            _digest(identity.get("manifest_sha256"), "EEGNet source manifest")
+            _digest(identity.get("base_config_sha256"), "EEGNet base config")
+        else:
+            asset = assets[subject]
+            if not isinstance(asset, ChoProfileAssets60Hz):
+                raise ValueError("LaBraM v2 source input requires typed 60 Hz assets")
+            _cho_binding(
+                identity.get("binding"), catalog=catalog, episode=episodes[subject],
+                shot=episodes[subject].partitions[-1].shots_per_class, asset=asset,
+            )
+    optimizer = _mapping(fit.get("optimizer"), "v2 source fit optimizer")
+    if method == "eegnet":
+        expected_opt: dict[str, Any] = {
+            "name": "AdamW",
+            "learning_rate": policy.learning_rate,
+            "weight_decay": policy.weight_decay,
+            "betas": list(policy.betas),
+            "fresh": True,
+        }
+        expected_opt_keys = _V2_EEGNET_OPT_KEYS
+    else:
+        expected_opt = {
+            "name": "AdamW",
+            "learning_rate": policy.learning_rate,
+            "head_learning_rate": policy.head_learning_rate,
+            "weight_decay": policy.weight_decay,
+            "betas": list(policy.betas),
+            "layer_decay": policy.layer_decay,
+            "lora_b_lr_multiplier": policy.lora_b_lr_multiplier,
+            "fresh": True,
+        }
+        expected_opt_keys = _V2_LABRAM_OPT_KEYS
+    if set(optimizer) != expected_opt_keys or config_digest(optimizer) != config_digest(
+        expected_opt
+    ):
+        raise ValueError("v2 source fit optimizer differs from policy")
+    expected_cuda_enforced = contract_runtime.get("device") == "cuda:0"
+    if fit.get("deterministic_cuda_enforced") is not expected_cuda_enforced:
+        raise ValueError("v2 deterministic_cuda_enforced differs from runtime device")
+    _validate_v2_fit_runtime(fit.get("fit_runtime"), contract_runtime=contract_runtime)
+    _digest(fit.get("initial_state_sha256"), "initial source state")
+    expected_total_steps, expected_steps_per_epoch, expected_trials_per_epoch = (
+        _expected_v2_steps(
+            method=method,
+            training_subjects=training_subjects,
+            catalog_by_subject=catalog_by_subject,
+            policy=policy,
+        )
+    )
+    if type(fit.get("total_steps")) is not int or fit["total_steps"] != expected_total_steps:
+        raise ValueError("v2 source fit total_steps differs from pooled training schedule")
+    if method == "eegnet":
+        expected_norm = (
+            "all_modules_train_bn_updated" if policy.bn_mode == "train" else "all_modules_eval"
+        )
+        if (
+            fit.get("trainable_parameters") != "all"
+            or fit.get("normalization_and_dropout") != expected_norm
+        ):
+            raise ValueError("EEGNet v2 source fit trainable parameters or normalization differs")
+        drop_probs = _mapping(fit.get("actual_dropout_probs"), "EEGNet actual_dropout_probs")
+        if not drop_probs or any(
+            isinstance(v, bool)
+            or not isinstance(v, (int, float))
+            or not math.isclose(float(v), float(policy.drop_prob), rel_tol=0.0, abs_tol=1e-12)
+            for v in drop_probs.values()
+        ):
+            raise ValueError("EEGNet actual_dropout_probs differs from v2_source_policy")
+        bn_tracked = _rows(fit.get("batchnorm_num_batches_tracked"), "EEGNet BN tracked counts")
+        if not bn_tracked or any(type(v) is not int or v < 0 for v in bn_tracked):
+            raise ValueError("EEGNet BN tracked counts must be non-empty nonnegative integers")
+        if policy.bn_mode == "train" and any(v < expected_total_steps for v in bn_tracked):
+            raise ValueError("EEGNet bn_mode='train' BN counts smaller than total_steps")
+        if policy.bn_mode == "eval" and any(v > 1 for v in bn_tracked):
+            raise ValueError("EEGNet bn_mode='eval' BN counts mutated during fit")
+    else:
+        if fit.get("cached_frozen_features") is not policy.cached_frozen_features:
+            raise ValueError("LaBraM v2 cached_frozen_features differs from policy")
+        expected_labram_norm = (
+            "cached_frozen_cls_token_eval_head_only"
+            if policy.cached_frozen_features
+            else (
+                "train_dropout_configured_affine_follows_mask"
+                if any(
+                    rate > 0.0
+                    for rate in (policy.drop_prob, policy.attn_drop_prob, policy.drop_path_prob)
+                )
+                else "all_modules_eval_zero_dropout_affine_follows_mask"
+            )
+        )
+        if fit.get("normalization_and_dropout") != expected_labram_norm:
+            raise ValueError("LaBraM v2 source fit normalization_and_dropout differs")
+        _mask(
+            fit.get("mask"), method=method, source_settings=source_settings,
+            support_settings=_mapping(candidate["support"], "candidate support settings"),
+            support=False,
+        )
+    summaries = _rows(fit.get("epoch_summaries"), "v2 epoch summaries")
+    if len(summaries) != policy.epochs:
+        raise ValueError("v2 epoch summary count differs from policy epochs")
+    for epoch_index, raw_summary in enumerate(summaries, start=1):
+        summary = _mapping(raw_summary, "v2 epoch summary")
+        if set(summary) != _V2_EPOCH_SUMMARY_KEYS:
+            raise ValueError("v2 epoch summary fields differ from schema")
+        mean_loss = summary.get("mean_loss")
+        lr_mult = summary.get("final_lr_multiplier")
+        expected_lr_mult = cosine_warmup_lr_multiplier(
+            epoch_index * expected_steps_per_epoch - 1,
+            expected_total_steps,
+            warmup_fraction=policy.warmup_fraction,
+            min_lr_ratio=policy.min_lr_ratio,
+        )
+        if (
+            type(summary.get("epoch")) is not int
+            or summary["epoch"] != epoch_index
+            or type(summary.get("steps")) is not int
+            or summary["steps"] != expected_steps_per_epoch
+            or type(summary.get("trials_seen")) is not int
+            or summary["trials_seen"] != expected_trials_per_epoch
+            or isinstance(mean_loss, bool)
+            or not isinstance(mean_loss, (int, float))
+            or not math.isfinite(float(mean_loss))
+            or isinstance(lr_mult, bool)
+            or not isinstance(lr_mult, (int, float))
+            or not math.isfinite(float(lr_mult))
+            or not math.isclose(float(lr_mult), expected_lr_mult, rel_tol=0.0, abs_tol=1e-12)
+        ):
+            raise ValueError("v2 epoch summary schema, lr_multiplier or step accounting differs")
+        _digest(summary.get("state_sha256_after"), "v2 epoch state")
+    fitted = _digest(fit.get("fitted_state_sha256"), "fitted source state")
+    if summaries[-1]["state_sha256_after"] != fitted:
+        raise ValueError("v2 final source state differs from last epoch summary")
+    return fitted, expected_total_steps
+
+
 def _required_complete_selection_steps(
     selection: SourceSelection, candidates: Sequence[Mapping[str, Any]],
 ) -> int:
@@ -386,6 +686,8 @@ def _verify_cho_selection_structure(
     adapter_model_state_sha256: str,
     adapter_source_settings: Mapping[str, Any],
     adapter_support_settings: Mapping[str, Any],
+    allow_frozen: bool = False,
+    allow_v2_source_shot_reuse: bool = False,
 ) -> VerifiedChoSelection:
     """Check complete-record coherence without admitting its compute budget.
 
@@ -393,6 +695,10 @@ def _verify_cho_selection_structure(
     whose minimum complete run already exceeds the engineering step ceiling.
     Production target admission must call verify_cho_selection_evidence instead.
     """
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
+    if type(allow_v2_source_shot_reuse) is not bool:
+        raise ValueError("allow_v2_source_shot_reuse must be a boolean")
     if (
         not isinstance(plan, CasePlan)
         or plan.dataset != "cho2017"
@@ -408,7 +714,7 @@ def _verify_cho_selection_structure(
     ):
         raise ValueError("the complete typed 52-subject Cho catalog is required")
     config = config_snapshot(protocol_config)
-    shots = validate_protocol(config)
+    shots = validate_protocol(config, allow_frozen=allow_frozen)
     protocol_settings = _mapping(config["protocol"], "protocol settings")
     if (
         plan.shots_per_class not in shots
@@ -448,25 +754,60 @@ def _verify_cho_selection_structure(
     ):
         raise ValueError("selection contract digest, purpose or completion differs")
     source = asdict(capture_source(root.resolve()))
+    is_v2 = "selection_policy" in contract
+    if is_v2 and contract.get("selection_policy") != "fixed_preregistered_v2":
+        raise ValueError("unsupported selection_policy in selection contract")
+    expected_source_policy = (
+        "all_non_target_subjects; fixed_preregistered_no_inner_loso"
+        if is_v2
+        else "all_non_target_subjects; inner_validation_also_excluded"
+    )
+    expected_score = (
+        "none_fixed_preregistered_v2"
+        if is_v2
+        else "mean_subject_balanced_accuracy_exact_rational"
+    )
+    expected_tie_break = (
+        "single_preregistered_candidate"
+        if is_v2
+        else "first_in_declared_candidate_order"
+    )
     seed_field = "model_and_sampling_seed" if plan.method == "eegnet" else "head_and_sampling_seed"
+    contract_shots = contract.get("shots_per_class")
+    shots_match = (
+        type(contract_shots) is int
+        and (
+            contract_shots == plan.shots_per_class
+            or (is_v2 and allow_v2_source_shot_reuse and contract_shots in shots)
+        )
+    )
     if (
         contract.get("method") != plan.method
         or contract.get("dataset") != plan.dataset
         or contract.get("selection") != config_snapshot(asdict(selection))
         or contract.get("protocol_sha256") != config_digest(config)
-        or contract.get("shots_per_class") != plan.shots_per_class
+        or not shots_match
         or contract.get(seed_field) != plan.model_seed
         or type(contract.get(seed_field)) is not int
         or contract.get("source") != source
-        or contract.get("source_policy")
-        != "all_non_target_subjects; inner_validation_also_excluded"
-        or contract.get("score") != "mean_subject_balanced_accuracy_exact_rational"
-        or contract.get("tie_break") != "first_in_declared_candidate_order"
+        or contract.get("source_policy") != expected_source_policy
+        or contract.get("score") != expected_score
+        or contract.get("tie_break") != expected_tie_break
         or contract.get("early_stopping") is not False
         or contract.get("engineering_only") is not True
         or contract.get("scientific_evaluation") is not False
     ):
         raise ValueError("selection contract differs from the live planned source case")
+    if is_v2:
+        if "v2_source_policy" not in contract or "v2_support_policy" not in contract:
+            raise ValueError(
+                "v2 selection contract requires explicit v2_source_policy and v2_support_policy"
+            )
+        parsed_v2_src = _parse_v2_source_policy(contract["v2_source_policy"])
+        parsed_v2_sup = _parse_v2_support_policy(contract["v2_support_policy"])
+        validate_cho_v2_policies(plan.method, parsed_v2_src, parsed_v2_sup)
+    elif "v2_source_policy" in contract or "v2_support_policy" in contract:
+        raise ValueError("v1 selection contract cannot carry v2 policy keys")
     maximum_steps = contract.get("maximum_gradient_steps")
     if type(maximum_steps) is not int or not 1 <= maximum_steps <= (
         selection_gradient_ceiling(root)
@@ -484,20 +825,44 @@ def _verify_cho_selection_structure(
     ):
         raise ValueError("source selection runtime is incomplete")
     if plan.method == "eegnet":
-        if contract.get("outer_target") != plan.target_subject or assets or contract.get(
+        if is_v2:
+            if (
+                contract.get("outer_target") != plan.target_subject
+                or assets
+                or contract.get("profile_a_manifests") != {}
+            ):
+                raise ValueError("EEGNet Cho v2 selection requires empty Profile A sidecar map")
+            if "source_execution" in contract:
+                execution = _mapping(contract["source_execution"], "EEGNet v2 source execution")
+                if (
+                    execution.get("source_device") != runtime["device"]
+                    or execution.get("support_query_device") != "cpu"
+                    or execution.get("checkpoint_policy") != "disabled"
+                    or execution.get("optimizer_resume") != "none"
+                ):
+                    raise ValueError("EEGNet v2 source execution differs from its runtime")
+            elif runtime["device"] != "cpu":
+                raise ValueError("CUDA EEGNet v2 source execution metadata is missing")
+        elif contract.get("outer_target") != plan.target_subject or assets or contract.get(
             "profile_a_manifests"
         ) != {} or runtime["device"] != "cpu" or "source_execution" in contract:
             raise ValueError("EEGNet Cho selection requires its empty Profile A sidecar map")
     else:
+        if is_v2 and contract.get("outer_target") != plan.target_subject:
+            raise ValueError("LaBraM Cho v2 selection contract requires matching outer_target")
         if "source_execution" in contract:
             execution = _mapping(contract["source_execution"], "LaBraM source execution")
+            expected_resume = "none" if is_v2 else "stateless_sgd_only"
+            allowed_ckpt = (
+                {"disabled"}
+                if is_v2
+                else {"disabled", "immutable_every_gradient_step_all_generations_retained"}
+            )
             if (
                 execution.get("source_device") != runtime["device"]
                 or execution.get("support_query_device") != "cpu"
-                or execution.get("checkpoint_policy") not in {
-                    "disabled", "immutable_every_gradient_step_all_generations_retained",
-                }
-                or execution.get("optimizer_resume") != "stateless_sgd_only"
+                or execution.get("checkpoint_policy") not in allowed_ckpt
+                or execution.get("optimizer_resume") != expected_resume
             ):
                 raise ValueError("LaBraM source execution differs from its runtime")
         elif runtime["device"] != "cpu":
@@ -522,8 +887,13 @@ def _verify_cho_selection_structure(
         if contract.get("profile_assets") != expected_assets:
             raise ValueError("selection assets differ from the actual 60 Hz map")
     candidates = _rows(contract.get("candidates"), "candidate roster")
-    if len(candidates) != 2:
-        raise ValueError("Cho selection requires two ordered candidates")
+    expected_candidates = 1 if is_v2 else 2
+    if len(candidates) != expected_candidates:
+        raise ValueError(
+            "Cho v2 selection requires one preregistered candidate"
+            if is_v2
+            else "Cho selection requires two ordered candidates"
+        )
     candidates = [_mapping(candidate, "candidate") for candidate in candidates]
     names = [candidate.get("name") for candidate in candidates]
     if any(not isinstance(name, str) or not name.strip() for name in names) or len(
@@ -553,6 +923,34 @@ def _verify_cho_selection_structure(
         for subject, catalog in catalog_by_subject.items()
     }
     folds = _rows(payload["folds"], "selection folds")
+    if is_v2:
+        scores = _rows(payload["scores"], "selection scores")
+        if folds != [] or scores != []:
+            raise ValueError("fixed_preregistered_v2 evidence must have empty folds and scores")
+        winner = names[0]
+        if payload["selected_candidate"] != winner:
+            raise ValueError("v2 selected candidate differs from single preregistered candidate")
+        selected = candidates[0]
+        if (
+            selected["source"] != config_snapshot(adapter_source_settings)
+            or selected["support"] != config_snapshot(adapter_support_settings)
+        ):
+            raise ValueError("selected candidate settings differ from the target adapter")
+        final_state, _ = _fit_v2(
+            payload["final_source_fit"],
+            candidate=selected,
+            training_subjects=selection.source_subjects,
+            catalog_by_subject=catalog_by_subject,
+            episodes=episodes,
+            assets=assets,
+            seed=plan.model_seed,
+            method=plan.method,
+            contract_v2_source=_mapping(contract["v2_source_policy"], "v2 source policy"),
+            contract_runtime=runtime,
+        )
+        if final_state != adapter_model_state_sha256:
+            raise ValueError("final source checkpoint differs from the target adapter model")
+        return VerifiedChoSelection(winner, evidence_sha256)
     expected_pairs = {
         (name, subject) for name in names for subject in selection.source_subjects
     }
@@ -703,6 +1101,8 @@ def verify_cho_selection_evidence(
     adapter_model_state_sha256: str,
     adapter_source_settings: Mapping[str, Any],
     adapter_support_settings: Mapping[str, Any],
+    allow_frozen: bool = False,
+    allow_v2_source_shot_reuse: bool = False,
 ) -> VerifiedChoSelection:
     """Admit complete Cho evidence only if its full selector work fit the hard cap.
 
@@ -722,16 +1122,28 @@ def verify_cho_selection_evidence(
         adapter_model_state_sha256=adapter_model_state_sha256,
         adapter_source_settings=adapter_source_settings,
         adapter_support_settings=adapter_support_settings,
+        allow_frozen=allow_frozen,
+        allow_v2_source_shot_reuse=allow_v2_source_shot_reuse,
     )
     payload = _mapping(record["payload"], "selection evidence payload")
     contract = _mapping(payload["contract"], "selection contract")
     maximum_steps = contract["maximum_gradient_steps"]
-    candidates = [
-        _mapping(candidate, "candidate")
-        for candidate in _rows(contract["candidates"], "candidate roster")
-    ]
     selection = source_selection(catalogs, target=plan.target_subject)
-    required = _required_complete_selection_steps(selection, candidates)
+    if "selection_policy" in contract:
+        policy = _parse_v2_source_policy(contract["v2_source_policy"])
+        catalog_by_subject = {catalog.subject: catalog for catalog in catalogs}
+        required, _, _ = _expected_v2_steps(
+            method=plan.method,
+            training_subjects=selection.source_subjects,
+            catalog_by_subject=catalog_by_subject,
+            policy=policy,
+        )
+    else:
+        candidates = [
+            _mapping(candidate, "candidate")
+            for candidate in _rows(contract["candidates"], "candidate roster")
+        ]
+        required = _required_complete_selection_steps(selection, candidates)
     if required > maximum_steps:
         raise ValueError(
             "complete Cho selector work exceeds the declared gradient-step ceiling: "

@@ -40,6 +40,12 @@ CHO_METHOD_FIELDS = (
     "method", "dataset", "input_profile", "variant_config_sha256", "candidates",
     "source_seed_policy", "source_policy", "score", "tie_break", "early_stopping",
 )
+CHO_METHOD_FIELDS_V2 = (
+    *CHO_METHOD_FIELDS,
+    "selection_policy",
+    "v2_source_policy",
+    "v2_support_policy",
+)
 CHO_FIRST_TRANCHE = frozenset({"labram_linear", "labram_lora", "labram_full", "eegnet"})
 MAXIMUM_ATTEMPTS = 2  # One initial attempt plus the single permitted retry.
 _LOCK_OWNERS = threading.local()
@@ -69,6 +75,65 @@ def environment_digest() -> str:
     )
 
 
+def validate_cho_v2_policies(
+    method: str,
+    v2_source: Any,
+    v2_support: Any | None,
+) -> None:
+    """Enforce exact Stage 2 method/architecture compatibility for Cho v2 policies."""
+    from adaptation.v2_training import SourceTrainingPolicyV2, SupportPolicyV2
+
+    if not isinstance(v2_source, SourceTrainingPolicyV2):
+        raise ValueError("v2_source must be a SourceTrainingPolicyV2 instance")
+    if v2_support is not None and not isinstance(v2_support, SupportPolicyV2):
+        raise ValueError("v2_support must be a SupportPolicyV2 instance or None")
+    if method == "eegnet":
+        if (
+            v2_source.cached_frozen_features
+            or v2_source.layer_decay is not None
+            or v2_source.lora_b_lr_multiplier != 1.0
+            or v2_source.head_learning_rate is not None
+            or v2_source.attn_drop_prob != 0.0
+            or v2_source.drop_path_prob != 0.0
+        ):
+            raise ValueError("EEGNet v2 source policy rejects LaBraM-only knobs")
+        if v2_source.bn_mode == "eval" and v2_source.drop_prob > 0.0:
+            raise ValueError(
+                "EEGNet bn_mode='eval' disables dropout; set drop_prob=0.0 or bn_mode='train'"
+            )
+        if v2_source.bn_mode == "train" and v2_source.batch_size < 2:
+            raise ValueError("bn_mode='train' requires v2_source.batch_size >= 2")
+        if v2_support is not None and v2_support.lora_b_lr_multiplier != 1.0:
+            raise ValueError("v2_support.lora_b_lr_multiplier != 1.0 is invalid for EEGNet")
+        return
+    if method not in {"labram_linear", "labram_lora", "labram_full"}:
+        raise ValueError(f"unsupported Cho v2 method: {method}")
+    if v2_source.bn_mode != "eval":
+        raise ValueError("LaBraM uses LayerNorm and requires bn_mode='eval'")
+    if method == "labram_lora":
+        if v2_source.layer_decay is not None:
+            raise ValueError("layer_decay is unsupported for labram_lora under v2")
+        if v2_source.cached_frozen_features:
+            raise ValueError("cached_frozen_features is valid only for labram_linear")
+        if (
+            v2_support is not None
+            and v2_support.lora_b_lr_multiplier != 1.0
+            and v2_support.support_scope == "head_only"
+        ):
+            raise ValueError(
+                "v2_support.lora_b_lr_multiplier != 1.0 requires LoRA support_scope='all'"
+            )
+        return
+    if v2_source.lora_b_lr_multiplier != 1.0:
+        raise ValueError("lora_b_lr_multiplier != 1.0 is valid only for labram_lora")
+    if v2_support is not None and v2_support.lora_b_lr_multiplier != 1.0:
+        raise ValueError("v2_support.lora_b_lr_multiplier != 1.0 is valid only for labram_lora")
+    if method == "labram_linear" and v2_source.layer_decay is not None:
+        raise ValueError("layer_decay is invalid for labram_linear")
+    if method == "labram_full" and v2_source.cached_frozen_features:
+        raise ValueError("cached_frozen_features is valid only for labram_linear")
+
+
 def method_configuration(mapping: Mapping[str, Any]) -> str:
     """Digest an explicit method configuration; missing declared fields refuse.
 
@@ -78,7 +143,9 @@ def method_configuration(mapping: Mapping[str, Any]) -> str:
     """
     raw = dict(mapping)
     if raw.get("dataset") == "cho2017" and raw.get("method") in CHO_FIRST_TRANCHE:
-        if set(raw) != set(CHO_METHOD_FIELDS):
+        is_v2 = "selection_policy" in raw
+        expected_fields = set(CHO_METHOD_FIELDS_V2) if is_v2 else set(CHO_METHOD_FIELDS)
+        if set(raw) != expected_fields:
             raise ValueError("Cho method configuration fields differ from static schema")
         method = raw["method"]
         profile = "cho_profile_a" if method == "eegnet" else "cho_profile_b_60hz_v1"
@@ -90,18 +157,66 @@ def method_configuration(mapping: Mapping[str, Any]) -> str:
                 raise ValueError("EEGNet cannot claim a Cho Profile B variant")
         else:
             require_digest(variant, "Cho Profile B variant config")
-        if (
-            raw["source_policy"] != "all_non_target_subjects; inner_validation_also_excluded"
-            or raw["score"] != "mean_subject_balanced_accuracy_exact_rational"
-            or raw["tie_break"] != "first_in_declared_candidate_order"
-            or raw["early_stopping"] is not False
-            or raw["source_seed_policy"]
-            != ("case_model_seed" if method == "labram_lora" else "none")
-        ):
-            raise ValueError("Cho static selection policy differs")
+        if is_v2:
+            if (
+                raw["selection_policy"] != "fixed_preregistered_v2"
+                or raw["source_policy"]
+                != "all_non_target_subjects; fixed_preregistered_no_inner_loso"
+                or raw["score"] != "none_fixed_preregistered_v2"
+                or raw["tie_break"] != "single_preregistered_candidate"
+                or raw["early_stopping"] is not False
+                or raw["source_seed_policy"]
+                != ("case_model_seed" if method == "labram_lora" else "none")
+            ):
+                raise ValueError("Cho v2 static selection policy differs")
+            from adaptation.v2_training import SourceTrainingPolicyV2, SupportPolicyV2
+
+            v2_src_raw = raw["v2_source_policy"]
+            if not isinstance(v2_src_raw, Mapping):
+                raise ValueError("Cho v2 method requires explicit v2_source_policy mapping")
+            v2_src_kwargs = dict(v2_src_raw)
+            if isinstance(v2_src_kwargs.get("betas"), list):
+                v2_src_kwargs["betas"] = tuple(v2_src_kwargs["betas"])
+            try:
+                v2_src_policy = SourceTrainingPolicyV2(**v2_src_kwargs)
+            except TypeError as error:
+                raise ValueError("invalid v2_source_policy fields") from error
+            if config_digest(asdict(v2_src_policy)) != config_digest(v2_src_raw):
+                raise ValueError("v2_source_policy differs from canonical schema")
+            v2_sup_raw = raw["v2_support_policy"]
+            v2_sup_policy: SupportPolicyV2 | None = None
+            if v2_sup_raw is not None:
+                if not isinstance(v2_sup_raw, Mapping):
+                    raise ValueError("v2_support_policy must be a mapping or None")
+                v2_sup_kwargs = dict(v2_sup_raw)
+                if isinstance(v2_sup_kwargs.get("betas"), list):
+                    v2_sup_kwargs["betas"] = tuple(v2_sup_kwargs["betas"])
+                try:
+                    v2_sup_policy = SupportPolicyV2(**v2_sup_kwargs)
+                except TypeError as error:
+                    raise ValueError("invalid v2_support_policy fields") from error
+                if config_digest(asdict(v2_sup_policy)) != config_digest(v2_sup_raw):
+                    raise ValueError("v2_support_policy differs from canonical schema")
+            validate_cho_v2_policies(method, v2_src_policy, v2_sup_policy)
+            expected_count = 1
+        else:
+            if (
+                raw["source_policy"] != "all_non_target_subjects; inner_validation_also_excluded"
+                or raw["score"] != "mean_subject_balanced_accuracy_exact_rational"
+                or raw["tie_break"] != "first_in_declared_candidate_order"
+                or raw["early_stopping"] is not False
+                or raw["source_seed_policy"]
+                != ("case_model_seed" if method == "labram_lora" else "none")
+            ):
+                raise ValueError("Cho static selection policy differs")
+            expected_count = 2
         candidates = raw["candidates"]
-        if not isinstance(candidates, (list, tuple)) or len(candidates) != 2:
-            raise ValueError("Cho method requires two ordered candidates")
+        if not isinstance(candidates, (list, tuple)) or len(candidates) != expected_count:
+            raise ValueError(
+                "Cho v2 method requires one preregistered candidate"
+                if is_v2
+                else "Cho method requires two ordered candidates"
+            )
         names = []
         for candidate in candidates:
             if not isinstance(candidate, Mapping) or set(candidate) != {
@@ -131,7 +246,7 @@ def method_configuration(mapping: Mapping[str, Any]) -> str:
                     or not math.isfinite(rate) or rate <= 0
                 ):
                     raise ValueError("Cho candidate learning rates must be finite and positive")
-        if len(set(names)) != 2:
+        if len(set(names)) != expected_count:
             raise ValueError("Cho candidate names must be distinct")
         return config_digest(raw)
     missing = [name for name in REQUIRED_METHOD_FIELDS if name not in raw]
@@ -966,6 +1081,54 @@ class CaseRecorder:
         for name in ("support_losses", "stage_timings_s"):
             if name in raw and not _finite_floats(raw[name]):
                 raise ValueError(f"{name} must be a list of finite numbers")
+        col_sums = [sum(row[c] for row in rows) for c in range(classes)]
+        if "ece_10bin" in raw:
+            ece = raw["ece_10bin"]
+            if (
+                isinstance(ece, bool)
+                or not isinstance(ece, (int, float))
+                or not math.isfinite(float(ece))
+                or not 0.0 <= float(ece) <= 1.0
+            ):
+                raise ValueError("ece_10bin must be a finite number in [0, 1]")
+        if "cohen_kappa" in raw:
+            kappa = raw["cohen_kappa"]
+            if (
+                isinstance(kappa, bool)
+                or not isinstance(kappa, (int, float))
+                or not math.isfinite(float(kappa))
+                or not -1.0 <= float(kappa) <= 1.0
+            ):
+                raise ValueError("cohen_kappa must be a finite number in [-1, 1]")
+            diag = sum(rows[i][i] for i in range(classes))
+            expected_prod = sum(sum(rows[i]) * col_sums[i] for i in range(classes))
+            kappa_num = total * diag - expected_prod
+            kappa_den = total * total - expected_prod
+            expected_kappa = 0.0 if kappa_den == 0 else float(Fraction(kappa_num, kappa_den))
+            if not math.isclose(float(kappa), expected_kappa, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError("cohen_kappa differs from confusion matrix")
+        if "pred_class_counts" in raw:
+            counts = raw["pred_class_counts"]
+            if (
+                not isinstance(counts, list)
+                or len(counts) != classes
+                or any(type(v) is not int or v < 0 for v in counts)
+                or counts != col_sums
+            ):
+                raise ValueError("pred_class_counts must match confusion matrix column sums")
+        if "single_class_collapsed" in raw:
+            collapsed = raw["single_class_collapsed"]
+            expected_collapsed = sum(c > 0 for c in col_sums) <= 1
+            if type(collapsed) is not bool or collapsed is not expected_collapsed:
+                raise ValueError("single_class_collapsed differs from confusion matrix columns")
+        if ("pred_class_0_count" in raw or "pred_class_1_count" in raw) and (
+            classes != 2
+            or type(raw.get("pred_class_0_count")) is not int
+            or type(raw.get("pred_class_1_count")) is not int
+            or raw["pred_class_0_count"] != col_sums[0]
+            or raw["pred_class_1_count"] != col_sums[1]
+        ):
+            raise ValueError("binary predicted class counts differ from confusion matrix")
         return raw
 
     def measured_identities(self) -> dict[tuple[str, str, str, int, int], str]:

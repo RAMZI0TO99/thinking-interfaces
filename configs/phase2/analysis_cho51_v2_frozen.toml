@@ -1,0 +1,54 @@
+# Signed Phase II Cho51 v2 Scientific Freeze Analysis Contract (Owner Sign-Off 8 December 2026)
+# Implements the adopted 12 October 2026 statistical design + 13 October 2026 51-target amendment
+# + 8 December 2026 owner sign-off covering all 4 nested shots [1, 5, 10, 20] (4,080 cells).
+# Historical configs/phase2/analysis.toml remains untouched.
+
+[analysis]
+schema_version = 1
+primary_dataset = "cho2017"
+target_roster = "subject_02..subject_52"
+excluded_dev_target = "subject_01"
+target_subject_count = 51
+degrees_of_freedom = 50
+source_cohort_count = 52
+evaluated_shots_per_class = [1, 5, 10, 20]
+total_planned_cells = 4080
+cells_per_shot_level = 1020
+primary_shots_per_class = 5
+primary_first = "labram_lora"
+primary_second = "labram_linear"
+primary_metric = "balanced_accuracy"
+additive_metrics = ["ece_10bin", "cohen_kappa", "pred_class_counts", "single_class_collapsed"]
+unit = "subject"
+seed_aggregation = "within_subject_exact_rational_mean"
+confidence_level = 0.95
+superiority_test = "paired_wilcoxon_pratt_one_sided_asymptotic_no_correction"
+superiority_alpha = 0.05
+superiority_requires_positive_exact_mean = true
+regularization_reference = "labram_full"
+anchor_reference = "eegnet"
+secondary_superiority_family = []
+secondary_superiority_adjustment = "holm_within_predeclared_family"
+secondary_families_status = "adopted_empty_all_other_contrasts_descriptive"
+descriptive_contrasts = [
+  "labram_lora_minus_labram_full",
+  "labram_lora_minus_eegnet",
+  "labram_full_minus_labram_linear",
+  "eegnet_minus_labram_linear",
+]
+nested_shot_curve_status = "primary_confirmatory_at_5shot_all_1_10_20shot_contrasts_descriptive"
+analysis_module = "evaluation/phase2_cho51_analysis.py"
+experiment_frozen = true
+gate_a_signed = false
+pretraining_overlap_disclosure = "unverified_cho2017_bci_overlap_mmidb_known_in_labram_pretraining_no_independence_claimed"
+
+[equivalence]
+first = "labram_lora"
+second = "labram_linear"
+margin = 0.05202907926797159
+alpha = 0.05
+confidence_level = 0.90
+degrees_of_freedom = 50
+source = "runs/equivalence_margin_freeze.json"
+source_sha256 = "abe6d03492697297d8023b42630bde10fe7d0c704e0625ba824412eaefe90e0c"
+interpretation = "frozen_planning_margin_not_clinical_interchangeability"

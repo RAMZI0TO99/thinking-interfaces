@@ -24,12 +24,15 @@ from evaluation.phase2_cell_aggregation_bridge import (
 from evaluation.phase2_cho_case_inputs import SELECTED_METHODS, ChoFirstTrancheRoute
 from evaluation.phase2_cho_method_template import (
     SCORE,
+    SCORE_V2,
     SOURCE_POLICY,
+    SOURCE_POLICY_V2,
     TIE_BREAK,
+    TIE_BREAK_V2,
     derive_cho_method_template,
 )
 from evaluation.phase2_factored_evidence import MAXIMUM_LOGICAL_BYTES, MAXIMUM_PACKED_BYTES
-from evaluation.phase2_protocol import require_digest, source_selection
+from evaluation.phase2_protocol import require_digest, selection_gradient_ceiling, source_selection
 from evaluation.phase2_records import verify_envelope
 from evaluation.phase2_runner import CaseRecorder, method_configuration
 from evaluation.phase2_selected_source_store import SelectedSourceStore
@@ -103,21 +106,43 @@ def _logical_record(record: Mapping[str, Any], pin: PinnedCaseCell) -> Mapping[s
 def _static_contract(
     contract: Mapping[str, Any], pin: PinnedCaseCell,
     route: ChoFirstTrancheRoute,
+    *,
+    maximum_gradient_ceiling: int,
 ) -> None:
     """Bind declared source policy, runtime and inputs without fold admission."""
     plan = pin.plan
+    is_v2 = "selection_policy" in contract
+    if is_v2:
+        if (
+            contract.get("selection_policy") != "fixed_preregistered_v2"
+            or "v2_source_policy" not in contract
+            or "v2_support_policy" not in contract
+        ):
+            raise ValueError("Cho selection static policy or runtime differs")
+    elif "v2_source_policy" in contract or "v2_support_policy" in contract:
+        raise ValueError("Cho selection static policy or runtime differs")
+    expected_source_policy = SOURCE_POLICY_V2 if is_v2 else SOURCE_POLICY
+    expected_score = SCORE_V2 if is_v2 else SCORE
+    expected_tie_break = TIE_BREAK_V2 if is_v2 else TIE_BREAK
     maximum_steps = contract.get("maximum_gradient_steps")
     runtime = _mapping(contract.get("runtime"), "Cho selection runtime")
+    if plan.method == "eegnet" or is_v2 or "outer_target" in contract:
+        declared_target = contract.get("outer_target")
+    else:
+        selection = contract.get("selection")
+        declared_target = (
+            selection.get("target_subject") if isinstance(selection, Mapping) else None
+        )
     if (
-        contract.get("outer_target") != plan.target_subject
-        or contract.get("source_policy") != SOURCE_POLICY
-        or contract.get("score") != SCORE
-        or contract.get("tie_break") != TIE_BREAK
+        declared_target != plan.target_subject
+        or contract.get("source_policy") != expected_source_policy
+        or contract.get("score") != expected_score
+        or contract.get("tie_break") != expected_tie_break
         or contract.get("early_stopping") is not False
         or contract.get("engineering_only") is not True
         or contract.get("scientific_evaluation") is not False
         or type(maximum_steps) is not int
-        or not 1 <= maximum_steps <= 256
+        or not 1 <= maximum_steps <= maximum_gradient_ceiling
         or runtime.get("device") not in ("cpu", "cuda:0")
         or runtime.get("dtype") != "float32"
         or type(runtime.get("torch_threads")) is not int
@@ -128,6 +153,21 @@ def _static_contract(
     ):
         raise ValueError("Cho selection static policy or runtime differs")
     if plan.method == "eegnet":
+        if is_v2:
+            if contract.get("profile_a_manifests") != {}:
+                raise ValueError("Cho EEGNet source input declarations differ")
+            if "source_execution" in contract:
+                execution = _mapping(contract["source_execution"], "Cho EEGNet source execution")
+                if (
+                    execution.get("source_device") != runtime["device"]
+                    or execution.get("support_query_device") != "cpu"
+                    or execution.get("checkpoint_policy") != "disabled"
+                    or execution.get("optimizer_resume") != "none"
+                ):
+                    raise ValueError("Cho EEGNet source execution differs from runtime")
+            elif runtime["device"] != "cpu":
+                raise ValueError("Cho EEGNet CUDA source execution metadata is missing")
+            return
         if (
             contract.get("profile_a_manifests") != {}
             or runtime["device"] != "cpu"
@@ -161,13 +201,17 @@ def _static_contract(
         raise ValueError("Cho selection Profile B assets differ from route")
     if "source_execution" in contract:
         execution = _mapping(contract["source_execution"], "Cho source execution")
+        expected_resume = "none" if is_v2 else "stateless_sgd_only"
+        allowed_ckpt = (
+            {"disabled"}
+            if is_v2
+            else {"disabled", "immutable_every_gradient_step_all_generations_retained"}
+        )
         if (
             execution.get("source_device") != runtime["device"]
             or execution.get("support_query_device") != "cpu"
-            or execution.get("checkpoint_policy") not in {
-                "disabled", "immutable_every_gradient_step_all_generations_retained",
-            }
-            or execution.get("optimizer_resume") != "stateless_sgd_only"
+            or execution.get("checkpoint_policy") not in allowed_ckpt
+            or execution.get("optimizer_resume") != expected_resume
         ):
             raise ValueError("Cho source execution differs from runtime")
     elif runtime["device"] != "cpu":
@@ -179,11 +223,24 @@ def _case_claims(
     route: ChoFirstTrancheRoute, protocol_sha256: str,
     expected_source: SourceProvenance,
     method_config_sha256: Mapping[str, str],
+    *,
+    maximum_gradient_ceiling: int,
+    protocol_shots: tuple[int, ...] = (),
+    allow_v2_source_shot_reuse: bool = False,
 ) -> ChoSelectionFileClaim:
     plan, identity = pin.plan, pin.identity
     contract = _mapping(payload.get("contract"), "Cho selection contract")
     final_fit = _mapping(payload.get("final_source_fit"), "Cho final source fit")
-    _static_contract(contract, pin, route)
+    _static_contract(
+        contract, pin, route, maximum_gradient_ceiling=maximum_gradient_ceiling,
+    )
+    if "selection_policy" in contract and (
+        payload.get("folds") != []
+        or payload.get("scores") != []
+        or final_fit.get("selection_policy") != "fixed_preregistered_v2"
+        or final_fit.get("steps") != []
+    ):
+        raise ValueError("Cho v2 selection evidence folds, scores or final_fit differ")
     assets = {} if plan.method == "eegnet" else route.labram_assets
     template = derive_cho_method_template(plan, contract, assets)
     derived_digest = method_configuration(template)
@@ -210,6 +267,15 @@ def _case_claims(
     expected_selection = config_snapshot(asdict(source_selection(
         route.catalogs, target=plan.target_subject,
     )))
+    is_v2 = "selection_policy" in contract
+    contract_shots = contract.get("shots_per_class")
+    shots_match = (
+        type(contract_shots) is int
+        and (
+            contract_shots == plan.shots_per_class
+            or (is_v2 and allow_v2_source_shot_reuse and contract_shots in protocol_shots)
+        )
+    )
     if (
         payload.get("purpose") != purpose
         or payload.get("complete") is not True
@@ -219,8 +285,7 @@ def _case_claims(
         or contract.get("dataset") != plan.dataset
         or contract.get("selection") != expected_selection
         or contract.get("protocol_sha256") != protocol_sha256
-        or type(contract.get("shots_per_class")) is not int
-        or contract["shots_per_class"] != plan.shots_per_class
+        or not shots_match
         or type(contract.get(seed_field)) is not int
         or contract[seed_field] != plan.model_seed
         or contract.get("source") != asdict(expected_source)
@@ -253,6 +318,7 @@ def verify_cho_recorded_selection_files(
     project_root: Path,
     expected_source: SourceProvenance,
     method_config_sha256: Mapping[str, str],
+    allow_v2_source_shot_reuse: bool = False,
 ) -> ChoSelectionFileWitness:
     """Check an externally pinned nonempty Cho subset without reading scores.
 
@@ -275,6 +341,8 @@ def verify_cho_recorded_selection_files(
         raise ValueError(
             "typed Cho route, recorder, source, method digests and nonempty pins are required"
         )
+    if type(allow_v2_source_shot_reuse) is not bool:
+        raise ValueError("allow_v2_source_shot_reuse must be a boolean")
     for method in SELECTED_METHODS:
         require_digest(method_config_sha256[method], f"{method} configuration")
     root = project_root.resolve(strict=True)
@@ -291,6 +359,13 @@ def verify_cho_recorded_selection_files(
     ):
         raise ValueError("Cho route protocol is not canonical JSON")
     protocol_sha256 = config_digest(protocol)
+    raw_shots = protocol.get("protocol", {}).get("shots_per_class", ())
+    protocol_shots = (
+        tuple(raw_shots)
+        if isinstance(raw_shots, list) and all(type(s) is int and s >= 1 for s in raw_shots)
+        else ()
+    )
+    maximum_gradient_ceiling = selection_gradient_ceiling(root)
     plans = set(route.plans)
     seen_cases: set[str] = set()
     # Retain both bytes and filesystem identity until the final reread.
@@ -348,6 +423,9 @@ def verify_cho_recorded_selection_files(
         claims.append(_case_claims(
             payload, metrics, pin, route, protocol_sha256, expected_source,
             method_config_sha256,
+            maximum_gradient_ceiling=maximum_gradient_ceiling,
+            protocol_shots=protocol_shots,
+            allow_v2_source_shot_reuse=allow_v2_source_shot_reuse,
         ))
 
     return ChoSelectionFileWitness(

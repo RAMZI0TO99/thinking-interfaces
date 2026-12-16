@@ -1,0 +1,31 @@
+# Signed Phase II Cho51 v2 Scientific Freeze Protocol (Owner Sign-Off 8 December 2026)
+# Historical unfrozen exploratory config configs/phase2/protocol.toml remains untouched.
+
+[protocol]
+schema_version = 1
+phase = 2
+scientific_mode = "exploratory"
+support_policy = "nested_fixed_earliest"
+shots_per_class = [1, 5, 10, 20]
+maximum_support_per_class = 20
+query_policy = "all_retained_after_maximum_support"
+inner_validation = "fixed_preregistered_v2"
+model_seeds = [11, 23, 37, 53, 71]
+support_draw_seed = "not_applicable_fixed_order"
+decision_register = "docs/phase2/decision_register.md"
+scientific_freeze_record = "docs/phase2/cho51_v2_scientific_freeze_20261208.md"
+experiment_frozen = true
+gate_a_signed = false
+pretraining_overlap_status = "unverified_cho2017_bci_disclosed_mmidb_known_in_labram_pretraining"
+
+[datasets.cho2017]
+artifact_directory = "data/processed/cho2017/profile_a"
+classes = ["left_hand", "right_hand"]
+expected_subjects = 52
+outer_target_subjects = "subject_02..subject_52"
+excluded_dev_target = "subject_01"
+
+[preparation]
+threshold_config = "configs/benchmark.toml"
+profile_identity = "phase1_profile_a_frozen_thresholds_partition_audit_only"
+output_root = "runs/phase2/cho51_v2_scientific_20261208"

@@ -13,7 +13,7 @@ from typing import Any
 
 from torch import nn
 
-from core.config import config_digest
+from core.config import config_digest, config_snapshot
 from core.provenance import capture_source
 from encoder.labram import LaBraMClassifier
 from evaluation.labram_parity import state_digest
@@ -30,12 +30,13 @@ from evaluation.phase2_pilot import (
     TrainedLaBraMAdapter,
 )
 from evaluation.phase2_protocol import require_digest
-from evaluation.phase2_records import CellIdentity
+from evaluation.phase2_records import CellIdentity, verify_envelope
 from evaluation.phase2_runner import CasePlan
 from evaluation.phase2_selected_source_store import (
     SelectedEvidenceFormat,
     SelectedSourcePublication,
     SelectedSourceStore,
+    SelectedWeightsFormat,
 )
 from evaluation.phase2_selection_evidence_binding import VerifiedChoSelection
 
@@ -111,13 +112,22 @@ def _require_selected_model_class(
 def publish_verified_cho_source(
     *, root: Path, plan: CasePlan, adapter: CaseAdapter,
     identity: CellIdentity, method_config: Mapping[str, Any],
-    protocol_config: Mapping[str, Any], evidence_path: Path,
+    protocol_config: Mapping[str, Any], evidence_path: Path | None,
     selection: VerifiedChoSelection,
+    weights_format: SelectedWeightsFormat = "full_v1",
+    initial_model: nn.Module | None = None,
+    store: SelectedSourceStore | None = None,
+    allowed_shots: tuple[int, ...] = (5,),
+    evidence_record: Mapping[str, Any] | None = None,
 ) -> VerifiedChoSourcePublication:
     """Publish one verified live source, with an independently derived recipe."""
     root = root.resolve()
     if identity.method != plan.method or identity.dataset != "cho2017":
         raise ValueError("Cho selected source identity differs from the plan")
+    if weights_format not in {"full_v1", "sparse_frozen_init_v2"}:
+        raise ValueError("Cho selected source weights format is unsupported")
+    if store is not None and store.root != root:
+        raise ValueError("selected source store belongs to another project root")
     model = _selected_model(adapter, plan.method)
     model_sha256 = state_digest(model)
     if model_sha256 != identity.checkpoint_sha256:
@@ -130,13 +140,39 @@ def publish_verified_cho_source(
         or config_digest(protocol_config) != identity.protocol_sha256
     ):
         raise ValueError("Cho source or protocol differs before publication")
-    prepared = prepare_cho_source_restore(
-        root=root, plan=plan, method_config=method_config,
-        expected_method_config_sha256=identity.method_config_sha256,
-        selected_candidate=selection.selected_candidate,
-    )
+    prep_kwargs: dict[str, Any] = {
+        "root": root,
+        "plan": plan,
+        "method_config": method_config,
+        "expected_method_config_sha256": identity.method_config_sha256,
+        "selected_candidate": selection.selected_candidate,
+    }
+    if allowed_shots != (5,):
+        prep_kwargs["allowed_shots"] = allowed_shots
+    prepared = prepare_cho_source_restore(**prep_kwargs)
     _require_selected_model_class(model, plan.method, prepared.model_recipe)
-    record = _persisted_record(root, evidence_path, selection.evidence_sha256)
+    if evidence_path is not None and evidence_record is not None:
+        raise ValueError("supply either evidence_path or evidence_record, not both")
+    if evidence_path is not None:
+        record = _persisted_record(root, evidence_path, selection.evidence_sha256)
+        evidence_format: SelectedEvidenceFormat = (
+            "factored_json_v1" if evidence_path.name.endswith(".factored.json")
+            else "canonical_json_v1"
+        )
+    elif evidence_record is not None:
+        if not isinstance(evidence_record, Mapping):
+            raise ValueError("evidence_record must be a string-keyed mapping")
+        record = config_snapshot(evidence_record)
+        ev_payload = record.get("payload")
+        if (
+            not isinstance(ev_payload, Mapping)
+            or not verify_envelope(record, kind="engineering_smoke", expected_payload=ev_payload)
+            or record.get("sha256") != selection.evidence_sha256
+        ):
+            raise ValueError("in-memory selection evidence differs from verified preclaim pin")
+        evidence_format = "canonical_json_v1"
+    else:
+        raise ValueError("either evidence_path or evidence_record is required for publication")
     payload = record.get("payload")
     contract = payload.get("contract") if isinstance(payload, Mapping) else None
     if (
@@ -149,40 +185,45 @@ def publish_verified_cho_source(
         or record.get("sha256") != selection.evidence_sha256
     ):
         raise ValueError("Cho selected evidence changed after preclaim verification")
-    evidence_format: SelectedEvidenceFormat = (
-        "factored_json_v1" if evidence_path.name.endswith(".factored.json")
-        else "canonical_json_v1"
-    )
-    publication = SelectedSourceStore(root).publish(
-        model, record, evidence_sha256=selection.evidence_sha256,
-        protocol_config=protocol_config, model_recipe=prepared.model_recipe,
-        evidence_format=evidence_format,
-    )
+    selected_store = store if store is not None else SelectedSourceStore(root)
+    store_pub_kwargs: dict[str, Any] = {
+        "evidence_sha256": selection.evidence_sha256,
+        "protocol_config": protocol_config,
+        "model_recipe": prepared.model_recipe,
+        "evidence_format": evidence_format,
+    }
+    if weights_format != "full_v1" or initial_model is not None:
+        store_pub_kwargs["weights_format"] = weights_format
+        store_pub_kwargs["initial_model"] = initial_model
+    publication = selected_store.publish(model, record, **store_pub_kwargs)
     require_digest(publication.manifest_sha256, "Cho selected source manifest")
     expected_manifest = (
-        root / "runs/phase2/selected_sources/manifests"
-        / f"{publication.manifest_sha256}.json"
+        selected_store.output / "manifests" / f"{publication.manifest_sha256}.json"
     )
     if (
         publication.evidence_sha256 != selection.evidence_sha256
         or publication.selected_candidate != selection.selected_candidate
         or publication.model_state_sha256 != identity.checkpoint_sha256
         or publication.evidence_format != evidence_format
-        or publication.weights_format != "full_v1"
+        or publication.weights_format != weights_format
         or publication.manifest_path != expected_manifest
         or publication.manifest_path.resolve() != expected_manifest
     ):
         raise ValueError("Cho published source differs from verified preclaim pins")
+    verify_kwargs: dict[str, Any] = {
+        "manifest_sha256": publication.manifest_sha256,
+        "evidence_sha256": selection.evidence_sha256,
+        "selection_contract_sha256": config_digest(contract),
+        "selected_candidate": selection.selected_candidate,
+        "protocol_config_sha256": identity.protocol_sha256,
+        "expected_source": source,
+        "model_recipe_sha256": config_digest(prepared.model_recipe),
+        "model_state_sha256": identity.checkpoint_sha256,
+    }
+    if store is not None:
+        verify_kwargs["store_root"] = selected_store.output
     witness = verify_cho_selected_manifest_files(
-        root, publication.manifest_path,
-        manifest_sha256=publication.manifest_sha256,
-        evidence_sha256=selection.evidence_sha256,
-        selection_contract_sha256=config_digest(contract),
-        selected_candidate=selection.selected_candidate,
-        protocol_config_sha256=identity.protocol_sha256,
-        expected_source=source,
-        model_recipe_sha256=config_digest(prepared.model_recipe),
-        model_state_sha256=identity.checkpoint_sha256,
+        root, publication.manifest_path, **verify_kwargs,
     )
     if (
         publication.weights_path != witness.weights_path

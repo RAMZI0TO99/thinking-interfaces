@@ -1,0 +1,32 @@
+{
+  "candidate_directory": "tools/local_validation/cho51_production_v2_e2e_qual_v3",
+  "files": [
+    {
+      "bytes": 2923,
+      "path": "README.md",
+      "sha256": "7aaeb4910cc53bb6a2ca194c86e9ee418c4ee38cfdd42d760c35eacbb3fc255a"
+    },
+    {
+      "bytes": 24063,
+      "path": "qual_worker.py",
+      "sha256": "c7f0f053b886c64f132e8da9036849d427c4defb89a3983b5919ebca54251ce9"
+    },
+    {
+      "bytes": 12387,
+      "path": "recipes.py",
+      "sha256": "7abf5fd26967ecc6a2bd171cca87983b338c253ad42919cbdc09bc03d3d8951e"
+    },
+    {
+      "bytes": 20525,
+      "path": "run_qualification.py",
+      "sha256": "7a0af830b96ce2acaa36d4695d3f4fa5f6a8864e2f328e3467ce66e029b6ac6c"
+    },
+    {
+      "bytes": 4968,
+      "path": "test_recipes.py",
+      "sha256": "afcbd334ea986da270b9a94b478c6dae5530087285d18bef1a6b9ddafdea41e2"
+    }
+  ],
+  "schema": "local_validation_source_manifest_v1",
+  "target_lock": "subject_01_excluded_dev_only"
+}

@@ -1,0 +1,252 @@
+# Signed Phase II Cho51 v2 Scientific Freeze Method Roster (Owner Sign-Off 8 December 2026)
+# Grounded in independently audited excluded-dev subject_01 Pilots #1-#3 (E112, E116, E117)
+# and production E2E qualification (E120, ACCEPTED_ENGINEERING_QUALIFICATION, 0 findings).
+# Historical configs/phase2/methods.toml remains untouched.
+
+[roster]
+schema_version = 1
+dataset = "cho2017"
+systems = ["labram_linear", "labram_lora", "labram_full"]
+anchors = ["eegnet"]
+evaluated_methods = ["labram_linear", "labram_lora", "labram_full", "eegnet"]
+same_backbone = ["labram_linear", "labram_lora", "labram_full"]
+experiment_frozen = true
+source_reuse_across_nested_shots = true
+nested_shots_per_class = [1, 5, 10, 20]
+primary_source_fit_shot = 5
+runtime_pin = "windows_venv_rtx4080_torch213_cu130_deterministic_fp32_tf32_off"
+pretraining_overlap_status = "unverified_cho2017_bci_disclosed_mmidb_known_in_labram_pretraining"
+
+[selection]
+target_query_tuning = false
+inner_validation = "fixed_preregistered_v2"
+selection_policy = "fixed_preregistered_v2"
+source_policy = "all_non_target_subjects; fixed_preregistered_no_inner_loso"
+score = "none_fixed_preregistered_v2"
+tie_break = "single_preregistered_candidate"
+early_stopping = false
+maximum_gradient_steps_ceiling = 5253
+write_legacy_evidence_copy = false
+labram_variant_config = "configs/phase2/cho_profile_b_60hz.toml"
+labram_variant_config_sha256 = "6a3d5b9afca7bc0b82532276df1ef8f0a14db85da0eb609b5176ac967d04afb3"
+
+[methods.eegnet]
+candidate_name = "eegnet_v2_e10_ls01"
+input_profile = "cho_profile_a"
+weights_format = "full_v1"
+source_seed_policy = "none"
+
+[methods.eegnet.candidate_source]
+steps_per_subject = 1
+batch_size = 32
+learning_rate = 0.001
+input_scale = 1000000.0
+
+[methods.eegnet.candidate_support]
+steps = 10
+learning_rate = 0.0005
+input_scale = 1000000.0
+query_batch_size = 32
+
+[methods.eegnet.v2_source_policy]
+optimizer = "adamw"
+epochs = 10
+batch_size = 32
+learning_rate = 0.001
+weight_decay = 0.0
+betas = [0.9, 0.999]
+warmup_fraction = 0.1
+min_lr_ratio = 0.05
+label_smoothing = 0.1
+grad_clip_norm = 1.0
+lora_b_lr_multiplier = 1.0
+drop_prob = 0.0
+attn_drop_prob = 0.0
+drop_path_prob = 0.0
+bn_mode = "train"
+cached_frozen_features = false
+extraction_batch_size = 32
+
+[methods.eegnet.v2_support_policy]
+optimizer = "adamw"
+steps = 10
+learning_rate = 0.0005
+weight_decay = 0.01
+betas = [0.9, 0.999]
+label_smoothing = 0.0
+l2_sp_lambda = 0.0
+grad_clip_norm = 1.0
+lora_b_lr_multiplier = 1.0
+support_scope = "all"
+query_batch_size = 32
+
+[methods.labram_linear]
+candidate_name = "labram_linear_cached_e5_ls01"
+input_profile = "cho_profile_b_60hz_v1"
+weights_format = "sparse_frozen_init_v2"
+source_seed_policy = "none"
+
+[methods.labram_linear.candidate_source]
+method = "linear"
+steps_per_subject = 1
+batch_size = 32
+learning_rate = 0.001
+
+[methods.labram_linear.candidate_support]
+method = "linear"
+steps = 5
+learning_rate = 0.00025
+query_batch_size = 32
+
+[methods.labram_linear.v2_source_policy]
+optimizer = "adamw"
+epochs = 5
+batch_size = 32
+learning_rate = 0.001
+head_learning_rate = 0.001
+weight_decay = 0.05
+betas = [0.9, 0.999]
+warmup_fraction = 0.1
+min_lr_ratio = 0.02
+label_smoothing = 0.1
+grad_clip_norm = 1.0
+lora_b_lr_multiplier = 1.0
+drop_prob = 0.0
+attn_drop_prob = 0.0
+drop_path_prob = 0.0
+bn_mode = "eval"
+cached_frozen_features = true
+extraction_batch_size = 32
+
+[methods.labram_linear.v2_support_policy]
+optimizer = "adamw"
+steps = 5
+learning_rate = 0.00025
+weight_decay = 0.01
+betas = [0.9, 0.999]
+label_smoothing = 0.1
+l2_sp_lambda = 0.05
+grad_clip_norm = 1.0
+lora_b_lr_multiplier = 1.0
+support_scope = "all"
+query_batch_size = 32
+
+[methods.labram_lora]
+candidate_name = "labram_lora_qkv12_e5_d0_ls01"
+input_profile = "cho_profile_b_60hz_v1"
+weights_format = "sparse_frozen_init_v2"
+source_seed_policy = "case_model_seed"
+
+[methods.labram_lora.candidate_source]
+target_modules = [
+  "backbone.blocks.0.attn.qkv",
+  "backbone.blocks.1.attn.qkv",
+  "backbone.blocks.2.attn.qkv",
+  "backbone.blocks.3.attn.qkv",
+  "backbone.blocks.4.attn.qkv",
+  "backbone.blocks.5.attn.qkv",
+  "backbone.blocks.6.attn.qkv",
+  "backbone.blocks.7.attn.qkv",
+  "backbone.blocks.8.attn.qkv",
+  "backbone.blocks.9.attn.qkv",
+  "backbone.blocks.10.attn.qkv",
+  "backbone.blocks.11.attn.qkv",
+]
+rank = 8
+alpha = 16.0
+seed = "$case_model_seed"
+train_head = true
+steps_per_subject = 1
+batch_size = 32
+learning_rate = 0.0002
+
+[methods.labram_lora.candidate_support]
+train_head = true
+steps = 5
+learning_rate = 0.00005
+query_batch_size = 32
+
+[methods.labram_lora.v2_source_policy]
+optimizer = "adamw"
+epochs = 5
+batch_size = 32
+learning_rate = 0.0002
+head_learning_rate = 0.0005
+weight_decay = 0.01
+betas = [0.9, 0.999]
+warmup_fraction = 0.2
+min_lr_ratio = 0.01
+label_smoothing = 0.1
+grad_clip_norm = 1.0
+lora_b_lr_multiplier = 4.0
+drop_prob = 0.0
+attn_drop_prob = 0.0
+drop_path_prob = 0.0
+bn_mode = "eval"
+cached_frozen_features = false
+extraction_batch_size = 32
+
+[methods.labram_lora.v2_support_policy]
+optimizer = "adamw"
+steps = 5
+learning_rate = 0.00005
+weight_decay = 0.01
+betas = [0.9, 0.999]
+label_smoothing = 0.1
+l2_sp_lambda = 0.05
+grad_clip_norm = 1.0
+lora_b_lr_multiplier = 4.0
+support_scope = "all"
+query_batch_size = 32
+
+[methods.labram_full]
+candidate_name = "labram_full_llrd_e3_d0_ls01"
+input_profile = "cho_profile_b_60hz_v1"
+weights_format = "full_v1"
+source_seed_policy = "none"
+
+[methods.labram_full.candidate_source]
+method = "full"
+steps_per_subject = 1
+batch_size = 32
+learning_rate = 0.0005
+
+[methods.labram_full.candidate_support]
+method = "full"
+steps = 10
+learning_rate = 0.001
+query_batch_size = 32
+
+[methods.labram_full.v2_source_policy]
+optimizer = "adamw"
+epochs = 3
+batch_size = 32
+learning_rate = 0.0005
+head_learning_rate = 0.0005
+weight_decay = 0.05
+betas = [0.9, 0.999]
+warmup_fraction = 0.2
+min_lr_ratio = 0.002
+label_smoothing = 0.1
+grad_clip_norm = 1.0
+layer_decay = 0.65
+lora_b_lr_multiplier = 1.0
+drop_prob = 0.0
+attn_drop_prob = 0.0
+drop_path_prob = 0.0
+bn_mode = "eval"
+cached_frozen_features = false
+extraction_batch_size = 32
+
+[methods.labram_full.v2_support_policy]
+optimizer = "adamw"
+steps = 10
+learning_rate = 0.001
+weight_decay = 0.01
+betas = [0.9, 0.999]
+label_smoothing = 0.1
+l2_sp_lambda = 0.05
+grad_clip_norm = 1.0
+lora_b_lr_multiplier = 1.0
+support_scope = "head_only"
+query_batch_size = 32

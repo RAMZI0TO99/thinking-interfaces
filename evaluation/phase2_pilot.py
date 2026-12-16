@@ -37,6 +37,7 @@ from adaptation.labram_manifest import (
 )
 from adaptation.labram_prompt_trained import PromptSourceSettings, TrainedPromptSourceModel
 from adaptation.tcpl_manifest import TCPLManifestRunner
+from adaptation.v2_training import SupportPolicyV2, compute_query_calibration_metrics
 from core.config import config_digest, config_snapshot, load_toml
 from core.provenance import capture_source
 from encoder.labram import LaBraMClassifier
@@ -147,6 +148,7 @@ class CaseOutcome:
     stage_timings_s: tuple[float, ...]
     cho_profile_binding: ChoProfileBinding60Hz | None = None
     anchor_prediction: AnchorPrediction | None = None
+    probabilities_supplied: bool = False
 
 
 class CaseAdapter(Protocol):
@@ -187,13 +189,25 @@ class LaBraMTunedAdapter:
     """
 
     def __init__(
-        self, method: str, model: LaBraMClassifier, support: LaBraMTuningSettings
+        self,
+        method: str,
+        model: LaBraMClassifier,
+        support: LaBraMTuningSettings,
+        *,
+        v2_support: SupportPolicyV2 | None = None,
+        allow_frozen: bool = False,
     ) -> None:
         if method not in ("labram_linear", "labram_partial", "labram_full"):
             raise ValueError("plain adapter covers the linear/partial/full methods")
+        if v2_support is not None and not isinstance(v2_support, SupportPolicyV2):
+            raise ValueError("v2_support must be a SupportPolicyV2 instance or None")
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
         self.method = method
         self._model = model
         self._support = support
+        self._v2_support = v2_support
+        self._allow_frozen = allow_frozen
 
     def predict_target(
         self,
@@ -211,9 +225,13 @@ class LaBraMTunedAdapter:
         runner = LaBraMTuningManifestRunner(
             root, config, catalogs, selection_record, self._model, assets,
             outer_target=outer_target,
+            allow_frozen=self._allow_frozen,
         )
         prediction = runner.predict_target(
-            episode_record, shots_per_class=shots_per_class, settings=self._support
+            episode_record,
+            shots_per_class=shots_per_class,
+            settings=self._support,
+            v2_support=self._v2_support,
         )
         return CaseOutcome(
             prediction.logits,
@@ -239,6 +257,9 @@ class TrainedLaBraMAdapter:
         model: LaBraMClassifier | TrainedPromptSourceModel,
         source_settings: LoRASourceSettings | AdapterSourceSettings | PromptSourceSettings,
         support: Any,
+        *,
+        v2_support: SupportPolicyV2 | None = None,
+        allow_frozen: bool = False,
     ) -> None:
         pairs = {
             "labram_lora": LoRASourceSettings,
@@ -247,10 +268,21 @@ class TrainedLaBraMAdapter:
         }
         if method not in pairs:
             raise ValueError("trained adapter covers LoRA, adapter and prompt methods")
+        if v2_support is not None:
+            if not isinstance(v2_support, SupportPolicyV2):
+                raise ValueError("v2_support must be a SupportPolicyV2 instance or None")
+            if method != "labram_lora":
+                raise ValueError("v2_support on TrainedLaBraMAdapter is supported for labram_lora")
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
+        if allow_frozen and method != "labram_lora":
+            raise ValueError("allow_frozen on TrainedLaBraMAdapter is supported for labram_lora")
         self.method = method
         self._model = model
         self._source_settings = source_settings
         self._support = support
+        self._v2_support = v2_support
+        self._allow_frozen = allow_frozen
 
     def predict_target(
         self,
@@ -278,8 +310,12 @@ class TrainedLaBraMAdapter:
                 source_settings=self._source_settings,
                 source_state_sha256=checkpoint,
                 outer_target=outer_target,
+                allow_frozen=self._allow_frozen,
             ).predict_target(
-                episode_record, shots_per_class=shots_per_class, settings=self._support
+                episode_record,
+                shots_per_class=shots_per_class,
+                settings=self._support,
+                v2_support=self._v2_support,
             )
         elif self.method == "labram_adapter":
             from adaptation.labram_adapter_trained import TrainedAdapterManifestRunner
@@ -367,8 +403,13 @@ class AnchorAdapter:
     """Target prediction for the matched EEGNet and EA-tangent anchors."""
 
     def __init__(
-        self, method: str, settings: EEGNetAnchorSettings | EATangentAnchorSettings,
+        self,
+        method: str,
+        settings: EEGNetAnchorSettings | EATangentAnchorSettings,
         model: nn.Module | None = None,
+        *,
+        v2_support: SupportPolicyV2 | None = None,
+        allow_frozen: bool = False,
     ) -> None:
         if method not in ("eegnet", "ea_tangent_lr"):
             raise ValueError("anchor adapter covers EEGNet and EA-tangent")
@@ -376,9 +417,18 @@ class AnchorAdapter:
             raise ValueError("the EEGNet anchor requires its fitted source model")
         if method == "ea_tangent_lr" and not isinstance(settings, EATangentAnchorSettings):
             raise ValueError("the EA-tangent anchor requires classical anchor settings")
+        if v2_support is not None:
+            if not isinstance(v2_support, SupportPolicyV2):
+                raise ValueError("v2_support must be a SupportPolicyV2 instance or None")
+            if method != "eegnet":
+                raise ValueError("v2_support on AnchorAdapter is supported for eegnet only")
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
         self.method = method
         self._settings = settings
         self._model = model
+        self._v2_support = v2_support
+        self._allow_frozen = allow_frozen
 
     def predict_target(
         self,
@@ -397,9 +447,13 @@ class AnchorAdapter:
             root, config, catalogs, selection_record, assets,
             outer_target=outer_target,
             eegnet_source=self._model,
+            allow_frozen=self._allow_frozen,
         )
         prediction = runner.predict_target(
-            episode_record, shots_per_class=shots_per_class, settings=self._settings
+            episode_record,
+            shots_per_class=shots_per_class,
+            settings=self._settings,
+            v2_support=self._v2_support,
         )
         if prediction.episode_sha256 != _episode_payload_sha(episode_record):
             raise ValueError("anchor prediction differs from the bound episode payload")
@@ -416,6 +470,7 @@ class AnchorAdapter:
             checkpoint,
             (time.perf_counter() - started,),
             anchor_prediction=prediction if prediction.method == "eegnet" else None,
+            probabilities_supplied=True,
         )
 
 
@@ -612,7 +667,17 @@ class TargetCaseExecutor:
         selection_record: Mapping[str, Any],
         episode_record: Mapping[str, Any],
         assets: Mapping[str, Any],
+        weights_format: str = "full_v1",
+        initial_model: nn.Module | None = None,
+        selected_source_store: Any | None = None,
+        allowed_shots: tuple[int, ...] = (5,),
+        allow_frozen: bool = False,
+        allow_v2_source_shot_reuse: bool = False,
     ) -> dict[str, Any]:
+        if type(allow_frozen) is not bool:
+            self._refused("allow_frozen must be a boolean")
+        if type(allow_v2_source_shot_reuse) is not bool:
+            self._refused("allow_v2_source_shot_reuse must be a boolean")
         if not self._admitted:
             self._refused("compute admission is required before executing a pilot case")
         elapsed = (time.perf_counter() - self._session_started) / 60.0
@@ -650,7 +715,7 @@ class TargetCaseExecutor:
             self._refused("source selection differs from the catalogs or cell identity")
         episode = nested_episode(
             target_catalogs[0],
-            shots=validate_protocol(config_snapshot(protocol_config)),
+            shots=validate_protocol(config_snapshot(protocol_config), allow_frozen=allow_frozen),
             protocol_sha256=identity.protocol_sha256,
         )
         if not verify_envelope(
@@ -679,19 +744,24 @@ class TargetCaseExecutor:
                 self._refused("persisted Cho selection evidence is required before claim")
             from evaluation.phase2_cho_execution_gate import verify_cho_case_preclaim
 
-            verified_selection = verify_cho_case_preclaim(
-                root=self._root,
-                plan=plan,
-                adapter=adapter,
-                identity=identity,
-                method_config=method_config,
-                evidence_path=selection_evidence_path,
-                evidence_sha256=selection_evidence_sha256,
-                protocol_config=protocol_config,
-                catalogs=catalogs,
-                selection_record=selection_record,
-                assets=assets,
-            )
+            preclaim_kwargs: dict[str, Any] = {
+                "root": self._root,
+                "plan": plan,
+                "adapter": adapter,
+                "identity": identity,
+                "method_config": method_config,
+                "evidence_path": selection_evidence_path,
+                "evidence_sha256": selection_evidence_sha256,
+                "protocol_config": protocol_config,
+                "catalogs": catalogs,
+                "selection_record": selection_record,
+                "assets": assets,
+            }
+            if allow_frozen:
+                preclaim_kwargs["allow_frozen"] = True
+            if allow_v2_source_shot_reuse:
+                preclaim_kwargs["allow_v2_source_shot_reuse"] = True
+            verified_selection = verify_cho_case_preclaim(**preclaim_kwargs)
             renewed = compute_admission(
                 self._root,
                 operator_admitted=self._admission.get("operator_compute_admitted") is True,
@@ -703,11 +773,25 @@ class TargetCaseExecutor:
                 publish_verified_cho_source,
             )
 
-            verified_publication = publish_verified_cho_source(
-                root=self._root, plan=plan, adapter=adapter, identity=identity,
-                method_config=method_config, protocol_config=protocol_config,
-                evidence_path=selection_evidence_path, selection=verified_selection,
-            )
+            pub_kwargs: dict[str, Any] = {
+                "root": self._root,
+                "plan": plan,
+                "adapter": adapter,
+                "identity": identity,
+                "method_config": method_config,
+                "protocol_config": protocol_config,
+                "evidence_path": selection_evidence_path,
+                "selection": verified_selection,
+            }
+            if weights_format != "full_v1":
+                pub_kwargs["weights_format"] = weights_format
+            if initial_model is not None:
+                pub_kwargs["initial_model"] = initial_model
+            if selected_source_store is not None:
+                pub_kwargs["store"] = selected_source_store
+            if allowed_shots != (5,):
+                pub_kwargs["allowed_shots"] = allowed_shots
+            verified_publication = publish_verified_cho_source(**pub_kwargs)
             publication = verified_publication.publication
             selected_manifest_witness = verified_publication.witness
             selected_source_manifest_sha256 = publication.manifest_sha256
@@ -788,6 +872,7 @@ class TargetCaseExecutor:
                     ),
                 )
             confusion, rational, query_count = _metrics(outcome)
+            calibration = _calibration_metrics(outcome)
             if cho_case:
                 assert selection_evidence_path is not None
                 from evaluation.phase2_cho_execution_gate import (
@@ -838,6 +923,7 @@ class TargetCaseExecutor:
                 "confusion_matrix": confusion,
                 "balanced_accuracy": [rational.numerator, rational.denominator],
                 "query_count": query_count,
+                **calibration,
                 **({"target_input_attestation": attestation} if attestation is not None else {}),
                 **({
                     "selection_evidence_path": selection_evidence_path.resolve().relative_to(
@@ -862,7 +948,28 @@ class TargetCaseExecutor:
             "stage_timings_s": [claim_seconds, *outcome.stage_timings_s],
             "confusion_matrix": confusion,
             "balanced_accuracy": [rational.numerator, rational.denominator],
+            **calibration,
         }
+
+
+def _calibration_metrics(outcome: CaseOutcome) -> dict[str, Any]:
+    """Compute additive 10-bin ECE, Cohen's kappa, and class-collapse diagnostics."""
+    logits = outcome.logits.detach().cpu().to(dtype=torch.float64)
+    if outcome.probabilities_supplied:
+        probs = logits.numpy()
+    else:
+        probs = torch.softmax(logits, dim=1).numpy()
+    computed = compute_query_calibration_metrics(probs, outcome.targets.detach().cpu().numpy())
+    result: dict[str, Any] = {
+        "ece_10bin": computed["ece_10bin"],
+        "cohen_kappa": computed["cohen_kappa"],
+        "pred_class_counts": computed["pred_class_counts"],
+        "single_class_collapsed": computed["single_class_collapsed"],
+    }
+    if "pred_class_0_count" in computed:
+        result["pred_class_0_count"] = computed["pred_class_0_count"]
+        result["pred_class_1_count"] = computed["pred_class_1_count"]
+    return result
 
 def _metrics(outcome: CaseOutcome) -> tuple[list[list[int]], Fraction, int]:
     logits, targets = outcome.logits, outcome.targets

@@ -1,0 +1,113 @@
+{
+  "schema": "phase2_cho51_v2_scientific_freeze_v1",
+  "signed_date_local": "2026-12-08T19:33:00+03:00",
+  "experiment_freeze_signed": true,
+  "scientific_mode": "exploratory",
+  "gate_a_signed": false,
+  "completed_scientific_cells_at_signing": 0,
+  "total_planned_cells": 4080,
+  "primary_shot_cells": 1020,
+  "target_subjects": {
+    "count": 51,
+    "first": "subject_02",
+    "last": "subject_52",
+    "excluded_dev_target": "subject_01",
+    "source_cohort_count": 52,
+    "degrees_of_freedom": 50
+  },
+  "shots_per_class": [1, 5, 10, 20],
+  "primary_shot_per_class": 5,
+  "source_reuse_across_nested_shots": true,
+  "model_seeds": [11, 23, 37, 53, 71],
+  "methods": ["labram_linear", "labram_lora", "labram_full", "eegnet"],
+  "owner_answers": {
+    "A1_disk": "i have freed some space so work what it",
+    "A2_d3_scope_and_freeze": "All 4 nested shots [1, 5, 10, 20] (4,080 cells, same ~31.8 GPU-hours via source reuse), disclose unverified pretraining overlap (Decisions 6-7), and sign experiment_freeze_signed = true",
+    "A3_d1_git_and_d2_deep": "Commit audited Phase II v2 + bounded-restore files/docs locally (explicit file list, excluding unrelated pre-existing edits) and adopt Cho2017 Deep Option A (Windows-260) + Option B (Linux-260) appendix",
+    "A4_d4_bd1_h0": "Keep BD1/P3 held at verified supplied-data milestone (164/164 cross-verified) and focus exclusively on Phase II science"
+  },
+  "cho2017_deep_adoption": {
+    "primary_table": "Option A (Windows-260, BA=0.641296, SD=0.113351, Rank 4/7)",
+    "appendix": "Option B (Linux-260, BA=0.637646, SD=0.113998, Rank 4/7)",
+    "phase2_runtime_pin": "windows_venv_rtx4080_torch213_cu130_deterministic_fp32_tf32_off"
+  },
+  "pretraining_overlap_disclosure": {
+    "decisions": [6, 7],
+    "cho2017_overlap_verified_independent": false,
+    "bci_iv_2a_overlap_verified_independent": false,
+    "mmidb_known_in_labram_pretraining": true,
+    "independence_claimed": false,
+    "statement": "Pretraining overlap between labram-base and Cho2017/BCI IV 2a is unverified; MMIDB is known in LaBraM pretraining. Disclosed on all scientific freeze and result records; no pretraining independence is claimed."
+  },
+  "pinned_configs": {
+    "configs/phase2/protocol_cho51_v2_frozen.toml": {
+      "file_sha256": "528c5230f763ee3ed720da1b0c28ceebd5285bdecdf16f1e4becf6ceff398790",
+      "config_digest": "fb08b540cc1927fdd51527e5394c1acaba07df6c385c209a2be14dfdb298ddab"
+    },
+    "configs/phase2/methods_cho51_v2_frozen.toml": {
+      "file_sha256": "d62c3515e314d9d00f2a3de1190965e7c8b1e3fbc5f2be7c8bdb077afb17917d",
+      "config_digest": "1426067a127a9cf7a8369d83f1f8f45e36ef4e56d09c521a232ad092f35e0ba4"
+    },
+    "configs/phase2/analysis_cho51_v2_frozen.toml": {
+      "file_sha256": "1d50cdc1b409e22d7c6ed2f3c86585098428012a0ecc92ae9db53d40777ce44a",
+      "config_digest": "d1991a546a34194308f4bc901479b5d829bb7c5f45e12f65a2702fde345b1dfc"
+    },
+    "configs/base.toml": "02c8e3011abfcafe170f791ec688c791b2187d8e547dd3b2655bae2b5eedf2c4",
+    "configs/benchmark.toml": "2dba370f37039cbee73726c407b7377ad9933385a1acab30f21cceca7bd369b5",
+    "configs/phase2/cho_profile_b_60hz.toml": "6a3d5b9afca7bc0b82532276df1ef8f0a14db85da0eb609b5176ac967d04afb3",
+    "configs/phase2/selection_ceiling.toml": "a7db3ba233c71ff73c5599baa2f48ffb7616deb1c239b7bbfc41b6ac8e466548",
+    "configs/phase2/forward_parity.toml": "c4fb40c5ad5ff8ec91e63b5c954d2ef6a15c9d164171991891536c8a7630ff3e",
+    "configs/labram_checkpoint_audit.toml": "4e4ed7e3ce72e5c54dd5b5808391254c32833506de65617508ec51d9f526edbb",
+    "runs/phase2/cho_60hz_subject01_checks/20260923_bounded/cohort_audit.json": "4c6bc85467c94908385f47762a67c0f2703eb87332573d4df1139b441b30b57d",
+    "runs/equivalence_margin_freeze.json": "abe6d03492697297d8023b42630bde10fe7d0c704e0625ba824412eaefe90e0c",
+    "configs/phase2/protocol.toml_historical_untouched": "d8b56cdb28c7cbf3999e9fc65f089535930bff23373ddf46b903695cf095fa95"
+  },
+  "locked_method_configuration_sha256": {
+    "eegnet": "fc1f00ba847832a57ff329ccf7fd6553ae63c1377bf50671c599b1aa2e34a6fa",
+    "labram_linear": "284ca22c971baabcfa1a81a3ef65b3589ab4671f9507688f2c4c52998fe589d0",
+    "labram_lora": "1cdf0ee60842587149cab9f144d5afc35ed775fdd7c885c7b1e282fd36f2a51c",
+    "labram_full": "ada7976decdc43de1414f8a0f15a838218e6c908ea71406184f7150ea941f447"
+  },
+  "weights_format_by_method": {
+    "eegnet": "full_v1",
+    "labram_linear": "sparse_frozen_init_v2",
+    "labram_lora": "sparse_frozen_init_v2",
+    "labram_full": "full_v1"
+  },
+  "scientific_output_root": "runs/phase2/cho51_v2_scientific_20261208",
+  "git_policy": {
+    "local_commit_authorized": true,
+    "push_authorized": false,
+    "explicit_audited_file_list_only": true,
+    "unrelated_preexisting_edits_preserved_untouched": true
+  },
+  "storage_policy": {
+    "delete_r1_to_r7": false,
+    "unchanged_repo_guards": {
+      "disk_floor_gib": 20.0,
+      "total_gpu_vram_min_mib": 8192,
+      "ram_floor_gib": 4.0,
+      "gpu_temp_pause_c": 80,
+      "gpu_temp_resume_c": 76,
+      "source_checkpoint_free_vram_headroom_gib": 1.0
+    },
+    "stricter_launcher_prefit_gates": {
+      "free_vram_floor_mib": 6144,
+      "gpu_temp_max_c": 80,
+      "ram_floor_gib": 4.0,
+      "disk_floor_gib": 20.0
+    },
+    "tranche_order": ["labram_linear", "eegnet", "labram_lora", "labram_full"]
+  },
+  "preserved_non_claims": {
+    "bd1_h0_status": "H0_NOT_ESTABLISHED",
+    "bd1_e1_status": "E1 REFUSED_UNADMITTED",
+    "bd1_p_status": "P disabled",
+    "bd1_bootstrap004": "FAILED_UNRELEASED_CONSUMED",
+    "bd1_diagnostics005": "unactivated",
+    "bd1_actual_restart_observed": false,
+    "bd1_design_obligations_qualified": "0/40",
+    "frozen_evidence_touched": false,
+    "default_phase2_stores_touched": false
+  }
+}

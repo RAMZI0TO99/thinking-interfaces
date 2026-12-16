@@ -35,6 +35,7 @@ from adaptation.labram_manifest import LaBraMTuningSettings
 from adaptation.labram_source import LaBraMSourceSettings
 from adaptation.labram_tuning import configure_labram_tuning
 from adaptation.source_selection import EEGNetSourceSettings
+from adaptation.v2_training import SupportPolicyV2
 from core.config import config_digest, config_snapshot, load_toml
 from core.provenance import capture_source
 from encoder.labram import LaBraMClassifier, configure_pretrained_sequence
@@ -78,6 +79,8 @@ class ChoSourceRestorePreparation:
     support_settings: SupportSettings
     model_config_path: Path | None
     baseline_weights_path: Path | None
+    v2_support: SupportPolicyV2 | None = None
+    eegnet_drop_prob: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,16 +316,23 @@ def _candidate_settings(
 def prepare_cho_source_restore(
     *, root: Path, plan: CasePlan, method_config: Mapping[str, Any],
     expected_method_config_sha256: str, selected_candidate: str,
+    allowed_shots: tuple[int, ...] = (5,),
 ) -> ChoSourceRestorePreparation:
     """Derive the model recipe without reading any selected-source manifest."""
     root = root.resolve()
     config = config_snapshot(method_config)
     require_digest(expected_method_config_sha256, "method configuration")
     if (
+        not isinstance(allowed_shots, tuple)
+        or not allowed_shots
+        or any(type(shot) is not int or shot < 1 for shot in allowed_shots)
+    ):
+        raise ValueError("allowed_shots must be a non-empty tuple of positive integers")
+    if (
         plan.dataset != "cho2017"
         or plan.method not in {"labram_linear", "labram_lora", "labram_full", "eegnet"}
         or plan.target_subject not in CHO_SUBJECTS
-        or plan.shots_per_class != 5
+        or plan.shots_per_class not in allowed_shots
         or plan.repetition != 1
         or plan.model_seed not in {11, 23, 37, 53, 71}
     ):
@@ -376,9 +386,20 @@ def prepare_cho_source_restore(
             "seed": materialized["source"]["seed"],
             "train_head": materialized["source"]["train_head"],
         }
+    v2_support: SupportPolicyV2 | None = None
+    raw_v2_support = config.get("v2_support_policy")
+    if raw_v2_support is not None:
+        sup_kwargs = dict(_mapping(raw_v2_support, "v2 support policy"))
+        if isinstance(sup_kwargs.get("betas"), list):
+            sup_kwargs["betas"] = tuple(sup_kwargs["betas"])
+        v2_support = SupportPolicyV2(**sup_kwargs)
+    eegnet_drop_prob: float | None = None
+    if plan.method == "eegnet" and "selection_policy" in config:
+        v2_src_map = _mapping(config.get("v2_source_policy"), "v2 source policy")
+        eegnet_drop_prob = float(v2_src_map["drop_prob"])
     return ChoSourceRestorePreparation(
         plan, selected_candidate, recipe, source, support,
-        model_config_path, baseline_weights_path,
+        model_config_path, baseline_weights_path, v2_support, eegnet_drop_prob,
     )
 
 
@@ -395,10 +416,16 @@ def _new_model(
             torch.random.set_rng_state(
                 torch.Generator(device="cpu").manual_seed(prepared.plan.model_seed).get_state()
             )
-            model: nn.Module = EEGNet(
-                n_chans=len(CHO_CHANNELS), n_outputs=len(CHO_CLASSES),
-                n_times=512, sfreq=128, final_layer_with_constraint=True,
-            ).cpu().float().eval()
+            eeg_kwargs: dict[str, Any] = {
+                "n_chans": len(CHO_CHANNELS),
+                "n_outputs": len(CHO_CLASSES),
+                "n_times": 512,
+                "sfreq": 128,
+                "final_layer_with_constraint": True,
+            }
+            if prepared.eegnet_drop_prob is not None:
+                eeg_kwargs["drop_prob"] = prepared.eegnet_drop_prob
+            model: nn.Module = EEGNet(**eeg_kwargs).cpu().float().eval()
             if final_fit is not None and (
                 final_fit.get("initial_state_sha256") != state_digest(model)
             ):
@@ -483,13 +510,17 @@ def verify_cho_selected_source_state(
     protocol_config: Mapping[str, Any], expected_model_recipe_sha256: str,
     expected_model_state_sha256: str,
     store: SelectedSourceStore | None = None,
+    allow_sparse: bool = False,
+    allowed_shots: tuple[int, ...] = (5,),
 ) -> ChoSelectedSourceStateWitness:
-    """Verify one full_v1 Cho tensor state against independent caller pins.
+    """Verify one Cho tensor state against independent caller pins.
 
-    This is a read-only analysis check. It cannot release a target adapter or
-    establish selector completeness or historical use. Callers must enforce
-    their own process lifetime and peak-memory policy for a complete roster.
+    By default requires full_v1 weights. When allow_sparse=True, accepts either
+    full_v1 or sparse_frozen_init_v2 manifests reconstructed over pinned initial
+    state. This is a read-only analysis check and cannot release a target adapter.
     """
+    if type(allow_sparse) is not bool:
+        raise ValueError("allow_sparse must be a boolean")
     root = root.resolve()
     require_digest(expected_model_recipe_sha256, "expected model recipe")
     require_digest(expected_model_state_sha256, "expected model state")
@@ -498,6 +529,7 @@ def verify_cho_selected_source_state(
         root=root, plan=plan, method_config=config,
         expected_method_config_sha256=expected_method_config_sha256,
         selected_candidate=selected_candidate,
+        allowed_shots=allowed_shots,
     )
     recipe_sha256 = config_digest(prepared.model_recipe)
     if recipe_sha256 != expected_model_recipe_sha256:
@@ -510,9 +542,14 @@ def verify_cho_selected_source_state(
         _MAXIMUM_EEGNET_WEIGHTS_BYTES
         if plan.method == "eegnet" else _MAXIMUM_LABRAM_WEIGHTS_BYTES
     )
-    before_weights = selected_store.preflight_full_weights(
-        manifest_sha256, maximum_bytes=maximum_weights_bytes,
-    )
+    if allow_sparse:
+        before_weights = selected_store.preflight_full_weights(
+            manifest_sha256, maximum_bytes=maximum_weights_bytes, allow_sparse=True,
+        )
+    else:
+        before_weights = selected_store.preflight_full_weights(
+            manifest_sha256, maximum_bytes=maximum_weights_bytes,
+        )
     prior_record, contract, final_fit = _pre_restore_evidence(
         selected_store, manifest_sha256, evidence_sha256,
     )
@@ -532,6 +569,29 @@ def verify_cho_selected_source_state(
         or final_fit.get("fitted_state_sha256") != expected_model_state_sha256
     ):
         raise ValueError("Cho selection contract differs from static method or state pin")
+    if "selection_policy" in config:
+        cfg_v2_src = config.get("v2_source_policy")
+        cfg_v2_sup = config.get("v2_support_policy")
+        if (
+            contract.get("selection_policy") != config["selection_policy"]
+            or "v2_source_policy" not in contract
+            or "v2_support_policy" not in contract
+            or not isinstance(contract["v2_source_policy"], Mapping)
+            or not isinstance(cfg_v2_src, Mapping)
+            or config_digest(contract["v2_source_policy"]) != config_digest(cfg_v2_src)
+            or (contract["v2_support_policy"] is None) != (cfg_v2_sup is None)
+            or (
+                contract["v2_support_policy"] is not None
+                and (
+                    not isinstance(contract["v2_support_policy"], Mapping)
+                    or not isinstance(cfg_v2_sup, Mapping)
+                    or config_digest(contract["v2_support_policy"]) != config_digest(cfg_v2_sup)
+                )
+            )
+        ):
+            raise ValueError("Cho v2 selection contract policies differ from static method pin")
+    elif any(k in contract for k in ("selection_policy", "v2_source_policy", "v2_support_policy")):
+        raise ValueError("v1 static method pin cannot verify a v2 selection contract")
     selected = [
         _mapping(row, "static candidate") for row in materialized_candidates
         if isinstance(row, Mapping) and row.get("name") == selected_candidate
@@ -543,9 +603,16 @@ def verify_cho_selected_source_state(
     model = _new_model(prepared, contract=contract, final_fit=final_fit)
     _check_labram_baseline(prepared)
     _require_host_ram(4.0)
-    if selected_store.preflight_full_weights(
-        manifest_sha256, maximum_bytes=maximum_weights_bytes,
-    ) != before_weights:
+    second_preflight = (
+        selected_store.preflight_full_weights(
+            manifest_sha256, maximum_bytes=maximum_weights_bytes, allow_sparse=True,
+        )
+        if allow_sparse
+        else selected_store.preflight_full_weights(
+            manifest_sha256, maximum_bytes=maximum_weights_bytes,
+        )
+    )
+    if second_preflight != before_weights:
         raise ValueError("Cho selected weights changed before bounded restore")
     restored = selected_store.restore(
         manifest_sha256, model, expected_evidence_sha256=evidence_sha256,
@@ -554,10 +621,11 @@ def verify_cho_selected_source_state(
     )
     _require_host_ram(4.0)
     publication = restored.publication
+    allowed_formats = {"full_v1", "sparse_frozen_init_v2"} if allow_sparse else {"full_v1"}
     if (
         restored.model is not model
         or restored.evidence_record != prior_record
-        or publication.weights_format != "full_v1"
+        or publication.weights_format not in allowed_formats
         or publication.manifest_sha256 != manifest_sha256
         or publication.evidence_sha256 != evidence_sha256
         or publication.selected_candidate != selected_candidate
@@ -566,9 +634,16 @@ def verify_cho_selected_source_state(
         or state_digest(model) != expected_model_state_sha256
     ):
         raise ValueError("restored Cho selected tensor state differs from external pins")
-    if selected_store.preflight_full_weights(
-        manifest_sha256, maximum_bytes=maximum_weights_bytes,
-    ) != before_weights:
+    final_preflight = (
+        selected_store.preflight_full_weights(
+            manifest_sha256, maximum_bytes=maximum_weights_bytes, allow_sparse=True,
+        )
+        if allow_sparse
+        else selected_store.preflight_full_weights(
+            manifest_sha256, maximum_bytes=maximum_weights_bytes,
+        )
+    )
+    if final_preflight != before_weights:
         raise ValueError("Cho selected weights changed during bounded restore")
     _runtime_dependencies(contract)
     if asdict(capture_source(root)) != contract.get("source"):
@@ -588,14 +663,25 @@ def restore_cho_selected_source(
     protocol_config: Mapping[str, Any], catalogs: tuple[TrialCatalog, ...],
     selection_record: Mapping[str, Any], assets: Mapping[str, Any],
     store: SelectedSourceStore | None = None,
+    allow_sparse: bool = False,
+    allowed_shots: tuple[int, ...] = (5,),
+    allow_frozen: bool = False,
+    allow_v2_source_shot_reuse: bool = False,
 ) -> VerifiedRestoredChoSource:
     """Release an adapter only after immutable storage and full Cho proof agree."""
+    if type(allow_sparse) is not bool:
+        raise ValueError("allow_sparse must be a boolean")
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
+    if type(allow_v2_source_shot_reuse) is not bool:
+        raise ValueError("allow_v2_source_shot_reuse must be a boolean")
     root = root.resolve()
     config = config_snapshot(method_config)
     prepared = prepare_cho_source_restore(
         root=root, plan=plan, method_config=config,
         expected_method_config_sha256=expected_method_config_sha256,
         selected_candidate=selected_candidate,
+        allowed_shots=allowed_shots,
     )
     selected_store = store if store is not None else SelectedSourceStore(root)
     if selected_store.root != root:
@@ -607,10 +693,18 @@ def restore_cho_selected_source(
     model = _new_model(
         prepared, contract=prior_contract, final_fit=prior_final_fit,
     )
+    maximum_weights_bytes = (
+        _MAXIMUM_EEGNET_WEIGHTS_BYTES
+        if plan.method == "eegnet" else _MAXIMUM_LABRAM_WEIGHTS_BYTES
+    )
     restored = selected_store.restore(
         manifest_sha256, model, expected_evidence_sha256=evidence_sha256,
         protocol_config=protocol_config, model_recipe=prepared.model_recipe,
+        maximum_weights_bytes=maximum_weights_bytes,
     )
+    allowed_formats = {"full_v1", "sparse_frozen_init_v2"} if allow_sparse else {"full_v1"}
+    if getattr(restored.publication, "weights_format", "full_v1") not in allowed_formats:
+        raise ValueError("restored selected source weights format is not admitted")
     record = restored.evidence_record
     payload = record["payload"]
     contract = payload["contract"]
@@ -630,25 +724,45 @@ def restore_cho_selected_source(
         validate_trained_lora(model, prepared.source_settings)
         adapter: ChoSelectedAdapter = TrainedLaBraMAdapter(
             plan.method, model, prepared.source_settings, prepared.support_settings,
+            v2_support=prepared.v2_support,
+            **({"allow_frozen": True} if allow_frozen else {}),
         )
     elif plan.method in {"labram_linear", "labram_full"}:
         if not isinstance(model, LaBraMClassifier) or not isinstance(
             prepared.support_settings, LaBraMTuningSettings
         ):
             raise ValueError("restored plain LaBraM architecture differs")
-        adapter = LaBraMTunedAdapter(plan.method, model, prepared.support_settings)
+        adapter = LaBraMTunedAdapter(
+            plan.method, model, prepared.support_settings,
+            v2_support=prepared.v2_support,
+            **({"allow_frozen": True} if allow_frozen else {}),
+        )
     else:
         if not isinstance(prepared.support_settings, EEGNetAnchorSettings):
             raise ValueError("restored EEGNet support settings differ")
-        adapter = AnchorAdapter("eegnet", prepared.support_settings, model)
-    verified = verify_cho_selection_evidence(
-        record=record, evidence_sha256=evidence_sha256, plan=plan,
-        protocol_config=protocol_config, catalogs=catalogs,
-        selection_record=selection_record, assets=assets, root=root,
-        adapter_model_state_sha256=state_digest(model),
-        adapter_source_settings=asdict(prepared.source_settings),
-        adapter_support_settings=asdict(prepared.support_settings),
-    )
+        adapter = AnchorAdapter(
+            "eegnet", prepared.support_settings, model,
+            v2_support=prepared.v2_support,
+            **({"allow_frozen": True} if allow_frozen else {}),
+        )
+    verify_ev_kwargs: dict[str, Any] = {
+        "record": record,
+        "evidence_sha256": evidence_sha256,
+        "plan": plan,
+        "protocol_config": protocol_config,
+        "catalogs": catalogs,
+        "selection_record": selection_record,
+        "assets": assets,
+        "root": root,
+        "adapter_model_state_sha256": state_digest(model),
+        "adapter_source_settings": asdict(prepared.source_settings),
+        "adapter_support_settings": asdict(prepared.support_settings),
+    }
+    if allow_frozen:
+        verify_ev_kwargs["allow_frozen"] = True
+    if allow_v2_source_shot_reuse:
+        verify_ev_kwargs["allow_v2_source_shot_reuse"] = True
+    verified = verify_cho_selection_evidence(**verify_ev_kwargs)
     _runtime_dependencies(contract)
     if (
         state_digest(model) != restored.publication.model_state_sha256

@@ -502,6 +502,133 @@ class ChoSelectedSourceRestoreTests(unittest.TestCase):
                         )
             self.assertTrue(publication.manifest_path.is_file())
 
+    def test_restore_cho_selected_source_enforces_method_weights_byte_bound(self) -> None:
+        method = "eegnet"
+        method_config = _method_config(method)
+        selected = method_config["candidates"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "configs").mkdir()
+            (root / "configs/base.toml").write_text(
+                "[storage]\nminimum_free_gb = 0.0\n", encoding="utf-8",
+            )
+            prepared = prepare_cho_source_restore(
+                root=root, plan=self.plan(method), method_config=method_config,
+                expected_method_config_sha256=config_digest(method_config),
+                selected_candidate=selected["name"],
+            )
+            model = _new_model(prepared)
+            initial_sha = state_digest(model)
+            protocol: dict[str, Any] = {
+                "protocol": {"schema_version": 1}, "datasets": {"cho2017": {}},
+            }
+            contract: dict[str, Any] = {
+                "method": method, "dataset": "cho2017",
+                "protocol_sha256": config_digest(protocol),
+                "source": asdict(capture_source(root)),
+                "candidates": method_config["candidates"],
+                "runtime": {
+                    "python": platform.python_version(),
+                    "torch": str(torch.__version__), "numpy": np.__version__,
+                    "braindecode": version("braindecode"),
+                    "device": "cpu", "dtype": "float32", "torch_threads": 2,
+                    "deterministic_algorithms": False,
+                },
+            }
+            evidence = envelope("engineering_smoke", {
+                "purpose": "bounded_eegnet_source_selection",
+                "contract": contract,
+                "contract_sha256": config_digest(contract),
+                "complete": True,
+                "selected_candidate": selected["name"],
+                "final_source_fit": {
+                    "candidate": selected["name"],
+                    "candidate_sha256": config_digest(selected),
+                    "initial_state_sha256": initial_sha,
+                    "fitted_state_sha256": initial_sha,
+                },
+                "outer_target_predictions_performed": False,
+            })
+            store = SelectedSourceStore(root)
+            publication = store.publish(
+                model, evidence, evidence_sha256=evidence["sha256"],
+                protocol_config=protocol, model_recipe=prepared.model_recipe,
+            )
+            seen_limits: list[int | None] = []
+            original_restore = store.restore
+
+            def spy_restore(*args: Any, **kwargs: Any) -> Any:
+                seen_limits.append(kwargs.get("maximum_weights_bytes"))
+                return original_restore(*args, **kwargs)
+
+            with patch.object(store, "restore", side_effect=spy_restore), self.assertRaisesRegex(
+                ValueError, "complete typed 52-subject Cho catalog",
+            ):
+                restore_cho_selected_source(
+                    root=root, plan=self.plan(method), method_config=method_config,
+                    expected_method_config_sha256=config_digest(method_config),
+                    selected_candidate=selected["name"],
+                    manifest_sha256=publication.manifest_sha256,
+                    evidence_sha256=evidence["sha256"],
+                    protocol_config=protocol, catalogs=(), selection_record={},
+                    assets={}, store=store,
+                )
+            self.assertEqual(seen_limits, [1 * 1024**2])
+            with patch(
+                "evaluation.phase2_cho_source_restore._MAXIMUM_EEGNET_WEIGHTS_BYTES",
+                publication.weights_path.stat().st_size - 1,
+            ), patch(
+                "evaluation.phase2_selected_source_store.load",
+            ) as decode, self.assertRaisesRegex(ValueError, "byte limit"):
+                restore_cho_selected_source(
+                    root=root, plan=self.plan(method), method_config=method_config,
+                    expected_method_config_sha256=config_digest(method_config),
+                    selected_candidate=selected["name"],
+                    manifest_sha256=publication.manifest_sha256,
+                    evidence_sha256=evidence["sha256"],
+                    protocol_config=protocol, catalogs=(), selection_record={},
+                    assets={}, store=store,
+                )
+            decode.assert_not_called()
+
+            # Also verify all three LaBraM Cho methods pass the 64 MiB ceiling
+            for labram_method in ("labram_linear", "labram_full", "labram_lora"):
+                with self.subTest(method=labram_method):
+                    labram_plan = CasePlan("cho2017", "subject_01", labram_method, 5, 11, 1)
+                    labram_config = _method_config(labram_method)
+                    labram_candidate = labram_config["candidates"][0]["name"]
+                    labram_limits: list[int | None] = []
+
+                    def labram_spy_restore(
+                        *args: Any, sink: list[int | None] = labram_limits, **kwargs: Any,
+                    ) -> Any:
+                        sink.append(kwargs.get("maximum_weights_bytes"))
+                        raise RuntimeError("stop_after_limit_check")
+
+                    with patch(
+                        "evaluation.phase2_cho_source_restore._labram_baseline",
+                        return_value=({"architecture": "synthetic"}, root / "cfg", root / "w"),
+                    ), patch(
+                        "evaluation.phase2_cho_source_restore._pre_restore_evidence",
+                        return_value=({}, {}, {}),
+                    ), patch(
+                        "evaluation.phase2_cho_source_restore._runtime_dependencies",
+                    ), patch(
+                        "evaluation.phase2_cho_source_restore._new_model",
+                        return_value=torch.nn.Linear(1, 1).eval(),
+                    ), patch.object(
+                        store, "restore", side_effect=labram_spy_restore,
+                    ), self.assertRaisesRegex(RuntimeError, "stop_after_limit_check"):
+                        restore_cho_selected_source(
+                            root=root, plan=labram_plan, method_config=labram_config,
+                            expected_method_config_sha256=config_digest(labram_config),
+                            selected_candidate=labram_candidate,
+                            manifest_sha256="a" * 64, evidence_sha256="b" * 64,
+                            protocol_config=protocol, catalogs=(), selection_record={},
+                            assets={}, store=store,
+                        )
+                    self.assertEqual(labram_limits, [64 * 1024**2])
+
 
 class ChoSelectedSourceStateWitnessTests(unittest.TestCase):
     """Real safetensors decode, pinned lineage and allocation-bound refusals."""

@@ -72,6 +72,10 @@ class CaseFiles:
 
 
 def _fixture(root: Path, *, factored: bool = False) -> CaseFiles:
+    (root / "configs/phase2").mkdir(parents=True, exist_ok=True)
+    (root / "configs/phase2/selection_ceiling.toml").write_text(
+        "maximum_gradient_steps = 5253\n", encoding="utf-8",
+    )
     subjects = ("subject_01", "subject_02", "subject_03")
     catalogs = tuple(
         TrialCatalog(
@@ -294,7 +298,7 @@ def test_republished_undeclared_winner_fails(tmp_path: Path) -> None:
     ("outer_target", "subject_02", "static policy"),
     ("source_policy", "target_included", "static policy"),
     ("score", "unbalanced", "static policy"),
-    ("maximum_gradient_steps", 257, "static policy"),
+    ("maximum_gradient_steps", 5254, "static policy"),
     ("profile_a_manifests", {"unexpected": "artifact"}, "source input"),
     ("final_candidate", "second", "case claims differ"),
     ("final_candidate_sha256", "0" * 64, "case claims differ"),
@@ -319,6 +323,20 @@ def test_republished_static_or_final_claim_fails(
     )
     with pytest.raises(ValueError, match=error):
         case.verify(repinned)
+
+
+def test_committed_selection_ceiling_5253_is_accepted(tmp_path: Path) -> None:
+    case = _fixture(tmp_path)
+    payload = json.loads(canonical_config_json(case.evidence["payload"]))
+    payload["contract"]["maximum_gradient_steps"] = 5253
+    payload["contract_sha256"] = config_digest(payload["contract"])
+    altered = envelope("engineering_smoke", payload)
+    altered_path = case.evidence_path.with_name(f"{altered['sha256']}.json")
+    _write(altered_path, altered)
+    repinned = case.republish_cell(
+        path=altered_path.relative_to(tmp_path).as_posix(), digest=altered["sha256"],
+    )
+    case.verify(repinned)
 
 
 def test_witness_detects_mutation_after_initial_claim_check(tmp_path: Path) -> None:
@@ -353,3 +371,161 @@ def test_physical_mutation_after_first_read_fails(tmp_path: Path) -> None:
         pytest.raises(ValueError, match="physical file changed"),
     ):
         case.verify()
+
+
+def test_eegnet_missing_outer_target_fails(tmp_path: Path) -> None:
+    case = _fixture(tmp_path)
+    payload = json.loads(canonical_config_json(case.evidence["payload"]))
+    del payload["contract"]["outer_target"]
+    payload["contract_sha256"] = config_digest(payload["contract"])
+    altered = envelope("engineering_smoke", payload)
+    altered_path = case.evidence_path.with_name(f"{altered['sha256']}.json")
+    _write(altered_path, altered)
+    repinned = case.republish_cell(
+        path=altered_path.relative_to(tmp_path).as_posix(), digest=altered["sha256"],
+    )
+    with pytest.raises(ValueError, match="static policy"):
+        case.verify(repinned)
+
+
+def test_labram_outer_target_omitted_or_matched_and_mismatch_rejected(tmp_path: Path) -> None:
+    from evaluation.phase2_cho_case_inputs import CHO_SUBJECTS
+    from evaluation.phase2_profile_binding import ChoProfileAssets60Hz
+
+    (tmp_path / "configs/phase2").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "configs/phase2/selection_ceiling.toml").write_text(
+        "maximum_gradient_steps = 5253\n", encoding="utf-8",
+    )
+    catalogs = tuple(
+        TrialCatalog(
+            "cho2017", subject,
+            tuple(f"{subject}-{index}" for index in range(4)),
+            ("left_hand", "left_hand", "right_hand", "right_hand"),
+            ("left_hand", "right_hand"), _digest(subject), _digest("preprocessing"),
+        )
+        for subject in CHO_SUBJECTS
+    )
+    variant_sha = _digest("variant-60hz")
+    assets = {
+        subject: ChoProfileAssets60Hz(
+            _digest(f"b-art-{subject}"), _digest(f"b-man-{subject}"), variant_sha,
+        )
+        for subject in CHO_SUBJECTS
+    }
+    plan = CasePlan("cho2017", "subject_01", "labram_linear", 5, 11, 1)
+    protocol_json = canonical_config_json({"protocol": {"scope": "synthetic"}})
+    protocol_sha = config_digest(json.loads(protocol_json))
+    route = ChoFirstTrancheRoute((plan,), catalogs, assets, protocol_json, {}, {})
+    selection = source_selection(catalogs, target=plan.target_subject)
+    source = SourceProvenance("a" * 40, _digest("source"), False)
+    checkpoint = _digest("checkpoint")
+
+    def build_and_verify(outer_target_value: Any) -> None:
+        contract: dict[str, Any] = {
+            "method": plan.method, "dataset": plan.dataset,
+            "selection": config_snapshot(asdict(selection)),
+            "protocol_sha256": protocol_sha,
+            "shots_per_class": plan.shots_per_class,
+            "head_and_sampling_seed": plan.model_seed,
+            "source": asdict(source),
+            "candidates": [
+                {
+                    "name": "first",
+                    "source": {"method": "linear", "steps_per_subject": 1, "learning_rate": 0.001},
+                    "support": {"method": "linear", "steps": 1, "learning_rate": 0.001},
+                },
+                {
+                    "name": "second",
+                    "source": {"method": "linear", "steps_per_subject": 1, "learning_rate": 0.002},
+                    "support": {"method": "linear", "steps": 1, "learning_rate": 0.002},
+                },
+            ],
+            "source_policy": "all_non_target_subjects; inner_validation_also_excluded",
+            "score": "mean_subject_balanced_accuracy_exact_rational",
+            "tie_break": "first_in_declared_candidate_order",
+            "early_stopping": False,
+            "engineering_only": True,
+            "scientific_evaluation": False,
+            "maximum_gradient_steps": 5253,
+            "template_state_sha256": _digest("template"),
+            "initial_state_sha256": _digest("initial"),
+            "prior_template_training_verified": False,
+            "source_trial_pool": "all_profile_a_retained_trials_joined_to_profile_b",
+            "sampling_rate_hz": 200, "samples_per_trial": 800,
+            "stored_unit_volts": 0.0001, "extra_input_scale": 1.0,
+            "profile_assets": {s: asdict(assets[s]) for s in CHO_SUBJECTS},
+            "runtime": {
+                "device": "cpu", "dtype": "float32", "torch_threads": 1,
+                "deterministic_algorithms": True,
+                "python": "synthetic", "torch": "synthetic",
+                "numpy": "synthetic", "braindecode": "synthetic",
+            },
+        }
+        if outer_target_value is not None:
+            contract["outer_target"] = outer_target_value
+        method_digest = method_configuration(derive_cho_method_template(plan, contract, assets))
+        method_digests = {method: _digest(method) for method in SELECTED_METHODS}
+        method_digests[plan.method] = method_digest
+        evidence = envelope(
+            "engineering_smoke",
+            {
+                "purpose": "bounded_labram_source_selection",
+                "contract": contract,
+                "contract_sha256": config_digest(contract),
+                "complete": True,
+                "folds": [],
+                "selected_candidate": "first",
+                "scores": [],
+                "final_source_fit": {
+                    "candidate": "first",
+                    "candidate_sha256": config_digest(contract["candidates"][0]),
+                    "fitted_state_sha256": checkpoint,
+                },
+                "outer_target_predictions_performed": False,
+            },
+        )
+        ev_dir = tmp_path / "runs/phase2/selection_evidence"
+        ev_path = ev_dir / f"{evidence['sha256']}.json"
+        _write(ev_path, evidence)
+        rec_dir = tmp_path / "runs/phase2" / f"rec_{evidence['sha256'][:8]}"
+        recorder = CaseRecorder(rec_dir)
+        identity = CellIdentity(
+            plan.dataset, plan.target_subject, plan.method, plan.shots_per_class,
+            plan.model_seed, None, None, protocol_sha, _digest("episode"),
+            config_digest(asdict(selection)), method_digest, _digest("preprocessing"),
+            checkpoint, source.source_sha256, _digest("environment"),
+            source.git_commit, False,
+        )
+        cell = envelope(
+            "evaluation_cell",
+            {
+                "identity": asdict(identity),
+                "metrics": {
+                    "role": "outer_target",
+                    "selection_evidence_sha256": evidence["sha256"],
+                    "selection_evidence_path": ev_path.relative_to(tmp_path).as_posix(),
+                    "confusion_matrix": [[2, 0], [0, 2]],
+                    "balanced_accuracy": [1, 1],
+                    "query_count": 4,
+                },
+            },
+        )
+        _write(recorder.output_root / "cells" / f"{identity.sha256}.json", cell)
+        pin = PinnedCaseCell(
+            plan, ExpectedCell(*plan.identity_key), identity, 1,
+            cell["sha256"], _digest("success"), evidence["sha256"],
+        )
+        witness = verify_cho_recorded_selection_files(
+            route, recorder, (pin,),
+            project_root=tmp_path, expected_source=source,
+            method_config_sha256=method_digests,
+        )
+        witness.verify_stable()
+
+    # 1) Legacy v1 LaBraM contract without outer_target key passes via selection.target_subject.
+    build_and_verify(None)
+    # 2) Explicit matching outer_target passes.
+    build_and_verify("subject_01")
+    # 3) Explicit mismatched outer_target fails closed.
+    with pytest.raises(ValueError, match="static policy"):
+        build_and_verify("subject_02")

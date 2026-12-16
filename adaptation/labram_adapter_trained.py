@@ -249,7 +249,8 @@ def continue_trained_adapter_support(
     validate_trained_adapter(result.model, source_settings)
     if result.trainable_names != mask.trainable_names:
         raise ValueError("adapter support mask differs from declared continuation")
-    if any(not torch.equal(v, result.model.state_dict()[n]) for n, v in frozen.items()):
+    final_state = result.model.state_dict()
+    if any(not torch.equal(v, final_state[n]) for n, v in frozen.items()):
         raise ValueError("continuation changed a frozen parameter or buffer")
     return TrainedAdapterEpisodeResult(result.model, mask, result.losses)
 

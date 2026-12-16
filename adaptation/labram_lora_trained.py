@@ -20,6 +20,11 @@ from adaptation.labram_manifest import (
     LaBraMTuningSettings,
 )
 from adaptation.labram_tuning import configure_labram_tuning
+from adaptation.v2_training import (
+    SupportPolicyV2,
+    build_adamw_param_groups,
+    l2_sp_penalty,
+)
 from core.config import config_digest, config_snapshot
 from encoder.labram import LaBraMClassifier
 from evaluation.labram_parity import state_digest
@@ -142,11 +147,17 @@ def validate_trained_lora(model: LaBraMClassifier, settings: LoRASourceSettings)
 
 
 def configure_trained_lora(
-    model: LaBraMClassifier, settings: LoRASourceSettings, *, train_head: bool
+    model: LaBraMClassifier,
+    settings: LoRASourceSettings,
+    *,
+    train_head: bool,
+    train_lora: bool = True,
 ) -> LoRAMask:
     validate_trained_lora(model, settings)
-    if type(train_head) is not bool:
-        raise ValueError("explicit LoRA head policy required")
+    if type(train_head) is not bool or type(train_lora) is not bool:
+        raise ValueError("explicit LoRA head and adapter policies required")
+    if not train_head and not train_lora:
+        raise ValueError("at least one of train_head or train_lora must be enabled")
     model.requires_grad_(False)
     names = {
         f"{target}.parametrizations.weight.0.{part}"
@@ -156,7 +167,7 @@ def configure_trained_lora(
     adapter_count = 0
     for name, parameter in model.named_parameters():
         parameter.grad = None
-        if name in names:
+        if train_lora and name in names:
             parameter.requires_grad_(True)
             adapter_count += parameter.numel()
     model.head.requires_grad_(train_head)
@@ -196,10 +207,16 @@ def continue_trained_lora_support(
     *,
     source_settings: LoRASourceSettings,
     settings: LoRAContinuationSettings,
+    v2_support: SupportPolicyV2 | None = None,
 ) -> LoRAEpisodeResult:
     """Fresh optimizer and owned snapshot, preserving learned A/B tensors and the head."""
     if not isinstance(settings, LoRAContinuationSettings):
         raise ValueError("explicit learned-LoRA continuation settings required")
+    if v2_support is not None:
+        if not isinstance(v2_support, SupportPolicyV2):
+            raise ValueError("v2_support must be a SupportPolicyV2 instance")
+        if v2_support.support_scope == "head_only" and v2_support.lora_b_lr_multiplier != 1.0:
+            raise ValueError("lora_b_lr_multiplier != 1.0 is invalid with head_only support")
     validate_trained_lora(source, source_settings)
     _plain_snapshot(source, source_settings)  # Reject hybrid/non-LaBraM architecture.
     if (
@@ -213,27 +230,62 @@ def continue_trained_lora_support(
     ):
         raise ValueError("finite Profile B support and all-class integer labels required")
     model = copy.deepcopy(source)
-    mask = configure_trained_lora(model, source_settings, train_head=settings.train_head)
+    head_only = v2_support is not None and v2_support.support_scope == "head_only"
+    mask = configure_trained_lora(
+        model,
+        source_settings,
+        train_head=True if head_only else settings.train_head,
+        train_lora=not head_only,
+    )
     frozen = {n: v.clone() for n, v in model.state_dict().items() if n not in mask.trainable_names}
     selected = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.SGD(selected, lr=settings.learning_rate)
-    criterion = nn.CrossEntropyLoss()
+    if v2_support is None:
+        optimizer: torch.optim.Optimizer = torch.optim.SGD(selected, lr=settings.learning_rate)
+        criterion = nn.CrossEntropyLoss()
+        total_steps = settings.steps
+        anchor_params: dict[str, torch.Tensor] = {}
+    else:
+        total_steps = v2_support.steps
+        anchor_params = {
+            name: param.detach().clone()
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+        groups = build_adamw_param_groups(
+            model,
+            base_lr=v2_support.learning_rate,
+            weight_decay=v2_support.weight_decay,
+            lora_b_lr_multiplier=v2_support.lora_b_lr_multiplier,
+            num_blocks=len(model.backbone.blocks),
+        )
+        if v2_support.optimizer == "adamw":
+            optimizer = torch.optim.AdamW(groups, betas=v2_support.betas)
+        else:
+            optimizer = torch.optim.SGD(groups)
+        criterion = nn.CrossEntropyLoss(label_smoothing=v2_support.label_smoothing)
     x = inputs.detach().to(device="cpu", dtype=torch.float32).clone()
     y = targets.detach().to(device="cpu").clone()
     losses = []
-    for _ in range(settings.steps):
+    for _ in range(total_steps):
         optimizer.zero_grad(set_to_none=True)
         loss = criterion(model(x), y)
+        if v2_support is not None and v2_support.l2_sp_lambda > 0.0:
+            loss = loss + l2_sp_penalty(
+                model, anchor_params, l2_sp_lambda=v2_support.l2_sp_lambda
+            )
         if not torch.isfinite(loss):
             raise ValueError("nonfinite continuation loss")
         loss.backward()
         if any(p.grad is None or not torch.isfinite(p.grad).all() for p in selected):
             raise ValueError("missing or nonfinite continuation gradient")
+        if v2_support is not None and v2_support.grad_clip_norm is not None:
+            torch.nn.utils.clip_grad_norm_(selected, v2_support.grad_clip_norm)
         optimizer.step()
         losses.append(float(loss.detach()))
         validate_trained_lora(model, source_settings)
     optimizer.zero_grad(set_to_none=True)
-    if any(not torch.equal(v, model.state_dict()[n]) for n, v in frozen.items()):
+    final_state = model.state_dict()
+    if any(not torch.equal(v, final_state[n]) for n, v in frozen.items()):
         raise ValueError("continuation changed a frozen parameter or buffer")
     return LoRAEpisodeResult(model, mask, tuple(losses))
 
@@ -272,7 +324,10 @@ class TrainedLoRAManifestRunner:
         source_state_sha256: str,
         outer_target: str,
         validation_subject: str | None = None,
+        allow_frozen: bool = False,
     ) -> None:
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
         require_digest(source_state_sha256, "source_state_sha256")
         validate_trained_lora(source, source_settings)
         if state_digest(source) != source_state_sha256:
@@ -287,8 +342,10 @@ class TrainedLoRAManifestRunner:
             profile_assets,
             outer_target=outer_target,
             validation_subject=validation_subject,
+            allow_frozen=allow_frozen,
         )
         self._root = root.resolve()
+        self._allow_frozen = allow_frozen
         self._config: dict[str, Any] = config_snapshot(protocol_config)
         self._catalogs = {c.subject: c for c in catalogs}
         self._assets = dict(profile_assets)
@@ -311,9 +368,19 @@ class TrainedLoRAManifestRunner:
         record: Mapping[str, Any],
         shots: int,
         settings: LoRAContinuationSettings,
+        *,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> TrainedLoRAPrediction:
         if not isinstance(settings, LoRAContinuationSettings):
             raise ValueError("explicit learned-LoRA continuation settings required")
+        if v2_support is not None and not isinstance(v2_support, SupportPolicyV2):
+            raise ValueError("v2_support must be a SupportPolicyV2 instance")
+        if (
+            v2_support is not None
+            and v2_support.support_scope == "head_only"
+            and v2_support.lora_b_lr_multiplier != 1.0
+        ):
+            raise ValueError("lora_b_lr_multiplier != 1.0 is invalid with head_only support")
         validate_trained_lora(self._source, self._source_settings)
         if state_digest(self._source) != self._source_sha:
             raise ValueError("owned trained source changed")
@@ -327,7 +394,9 @@ class TrainedLoRAManifestRunner:
         else:
             episode = load_cho_profile_b_episode(
                 self._root, self._config, self._catalogs[subject], record,
-                shots_per_class=shots, **asdict(assets),
+                shots_per_class=shots,
+                allow_frozen=self._allow_frozen,
+                **asdict(assets),
             )
         adapted = continue_trained_lora_support(
             self._source,
@@ -335,14 +404,18 @@ class TrainedLoRAManifestRunner:
             torch.from_numpy(episode.support_labels),
             source_settings=self._source_settings,
             settings=settings,
+            v2_support=v2_support,
         )
         adapted_sha = state_digest(adapted.model)
         queries = torch.from_numpy(episode.query_signals)
+        query_batch = (
+            v2_support.query_batch_size if v2_support is not None else settings.query_batch_size
+        )
         with torch.inference_mode():
             logits = torch.cat(
                 [
-                    adapted.model(queries[i : i + settings.query_batch_size])
-                    for i in range(0, len(queries), settings.query_batch_size)
+                    adapted.model(queries[i : i + query_batch])
+                    for i in range(0, len(queries), query_batch)
                 ]
             ).clone()
         validate_trained_lora(adapted.model, self._source_settings)
@@ -371,19 +444,31 @@ class TrainedLoRAManifestRunner:
         )
 
     def predict_validation(
-        self, record: Mapping[str, Any], *, shots_per_class: int, settings: LoRAContinuationSettings
+        self,
+        record: Mapping[str, Any],
+        *,
+        shots_per_class: int,
+        settings: LoRAContinuationSettings,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> TrainedLoRAPrediction:
         if self._validation is None:
             raise ValueError("runner has no inner-validation subject")
         return self._predict(
-            self._validation, "inner_validation", record, shots_per_class, settings
+            self._validation, "inner_validation", record, shots_per_class, settings,
+            v2_support=v2_support,
         )
 
     def predict_target(
-        self, record: Mapping[str, Any], *, shots_per_class: int, settings: LoRAContinuationSettings
+        self,
+        record: Mapping[str, Any],
+        *,
+        shots_per_class: int,
+        settings: LoRAContinuationSettings,
+        v2_support: SupportPolicyV2 | None = None,
     ) -> TrainedLoRAPrediction:
         if self._validation is not None:
             raise ValueError("outer-target prediction is unavailable during inner validation")
         return self._predict(
-            self._selection.target_subject, "outer_target", record, shots_per_class, settings
+            self._selection.target_subject, "outer_target", record, shots_per_class, settings,
+            v2_support=v2_support,
         )

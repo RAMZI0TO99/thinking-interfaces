@@ -23,7 +23,11 @@ from scripts.audit_phase2_protocol import file_digest, read_catalog, validate_pr
 
 
 def load_cho_profile_a_subject(
-    root: Path, protocol_config: Mapping[str, Any], catalog: TrialCatalog
+    root: Path,
+    protocol_config: Mapping[str, Any],
+    catalog: TrialCatalog,
+    *,
+    allow_frozen: bool = False,
 ) -> BCIProfileASubject:
     """Re-audit Cho Profile A bytes and return owned retained rows.
 
@@ -33,9 +37,11 @@ def load_cho_profile_a_subject(
     catalog order, integer labels, the retained row indices and the pinned
     base-config digest.
     """
+    if type(allow_frozen) is not bool:
+        raise ValueError("allow_frozen must be a boolean")
     root = root.resolve()
     config: dict[str, Any] = config_snapshot(protocol_config)
-    validate_protocol(config)
+    validate_protocol(config, allow_frozen=allow_frozen)
     settings: dict[str, Any] = config["datasets"]["cho2017"]
     if (
         catalog.dataset != "cho2017"

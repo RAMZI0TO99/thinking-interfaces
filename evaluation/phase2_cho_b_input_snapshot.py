@@ -60,7 +60,10 @@ class _ChoBInputSnapshot:
         permitted_catalogs: tuple[TrialCatalog, ...],
         permitted_assets: Mapping[str, ChoProfileAssets60Hz],
         *, maximum_retained_bytes: int = _MAXIMUM_RETAINED_BYTES,
+        allow_frozen: bool = False,
     ) -> None:
+        if type(allow_frozen) is not bool:
+            raise ValueError("allow_frozen must be a boolean")
         if (
             type(maximum_retained_bytes) is not int
             or not 0 <= maximum_retained_bytes <= _MAXIMUM_RETAINED_BYTES
@@ -76,7 +79,8 @@ class _ChoBInputSnapshot:
             raise ValueError("Cho B input snapshot requires permitted Cho 60 Hz sources/assets")
         self._root = root.resolve()
         config: dict[str, Any] = config_snapshot(protocol_config)
-        shots = validate_protocol(config)
+        shots = validate_protocol(config, allow_frozen=allow_frozen)
+        self._allow_frozen = allow_frozen
         if config["datasets"]["cho2017"]["artifact_directory"] != (
             "data/processed/cho2017/profile_a"
         ):
@@ -184,7 +188,9 @@ class _ChoBInputSnapshot:
             self._subject_pins[catalog.subject] = pins
         loaded = load_cho_profile_b_episode(
             self._root, protocol_config, catalog, episode_record,
-            shots_per_class=shots_per_class, **asdict(profile_assets),
+            shots_per_class=shots_per_class,
+            allow_frozen=self._allow_frozen,
+            **asdict(profile_assets),
         )
         self._check_configuration(protocol_config)
         for pin in pins:

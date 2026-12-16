@@ -263,6 +263,7 @@ def verify_cho_selected_manifest_files(
     expected_source: SourceProvenance,
     model_recipe_sha256: str,
     model_state_sha256: str,
+    store_root: Path | None = None,
 ) -> ChoSelectedManifestWitness:
     """Bind one publication to external claims without restoring tensors or fitting.
 
@@ -288,10 +289,20 @@ def verify_cho_selected_manifest_files(
     base = root / "runs" / "phase2"
     if not manifest_path.is_relative_to(base):
         raise ValueError("selected source manifest escapes runs/phase2")
-    expected_manifest = (
-        base / "selected_sources" / "manifests"
-        / f"{manifest_sha256}.json"
-    )
+    if store_root is None:
+        store_dir = base / "selected_sources"
+    else:
+        if (
+            not isinstance(store_root, Path)
+            or store_root.is_symlink()
+            or not store_root.is_dir()
+            or store_root.resolve(strict=True) != store_root
+            or not store_root.is_relative_to(base)
+            or store_root == base
+        ):
+            raise ValueError("selected source store root must be a dedicated dir in runs/phase2")
+        store_dir = store_root
+    expected_manifest = store_dir / "manifests" / f"{manifest_sha256}.json"
     if manifest_path != expected_manifest:
         raise ValueError("selected source manifest path is not a direct pinned file")
     _direct_file(manifest_path, root)
